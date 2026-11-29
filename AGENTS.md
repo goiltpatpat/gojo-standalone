@@ -5,13 +5,13 @@
 </p>
 
 > **Notice to AI Agents (Cursor, Claude Code, Antigravity, Codex, Devin, Cline, LangChain, CrewAI):**
-> This file is the authoritative machine-readable guide and operational contract for interacting with, extending, or embedding **Gojo Standalone** (`gojo-hn` v2.2.0).
+> This file is the authoritative machine-readable guide and operational contract for interacting with, extending, or embedding **Gojo Standalone** (`gojo-hn` v2.3.0).
 
 ---
 
 ## 1. System Identity & Mission
 
-**Gojo** is an autonomous, production-grade tech intelligence pipeline and harvesting engine (`v2.2.0`, PEP 561 typed via `gojo/py.typed`). It serves as a specialized sensory organ for AI agents, providing:
+**Gojo** is an autonomous, production-grade tech intelligence pipeline and harvesting engine (`v2.3.0`, PEP 561 typed via `gojo/py.typed`). It serves as a specialized sensory organ for AI agents, providing:
 * Multi-sensor asynchronous ingestion across **8 feeds from 3 sensors** — Hacker News (`hn_top`, `hn_new`, `hn_best`, `hn_ask`, `hn_show`), **Lobste.rs** (`lobsters_hot`, `lobsters_new`), and **GitHub Trending** (`github_trending`) — with pooled `httpx.AsyncClient`, `asyncio.Semaphore(12)`, exponential backoff retries, flaky-sensor isolation, and `async with GojoHNService() as svc:` lifecycle management
 * Single-request Algolia discussion harvesting with root-subtree scoring, parent→child `[1]`/`[1.1]` path citations, and full-archive story search (`search_stories` / `hn_search_full`)
 * Concurrent article + Algolia fetching (`asyncio.gather`) and Content-Type-aware extraction (`trafilatura` / optional `[docs]` `pypdf` via `asyncio.to_thread` $\rightarrow$ semantic HTML $\rightarrow$ SSRF-guarded Jina Reader with Markdown newline preservation)
@@ -222,4 +222,4 @@ pip install -e ".[dev]"
 python3 -m pytest tests -v
 ```
 
-All 114 unit tests covering storage (WAL SQLite, FTS5, snapshots, temporal topic timelines, interest corpus), multi-sensor providers (HN, Lobste.rs, GitHub Trending), SSRF security (static, DNS, redirect hops), Six Eyes signals (velocity, SimHash, clustering, adaptive focus, cross-source corroboration, BM25), prompt parsing (EN/TH), Algolia subtree discussions, LLM failover, `GojoAgentToolkit` (10 tools, multi-framework schemas, dispatch), MCP prompts/resources (10 tools, 3 prompts, 3 resources), CLI supercommands, and briefing workflows must pass.
+All 130 unit tests covering storage (WAL SQLite, FTS5, hybrid vector RRF, snapshots, temporal topic timelines, Entity TKG, interest corpus), multi-sensor providers (HN, Lobste.rs, GitHub Trending), SSRF security (static, DNS, pinned-IP anti-rebinding, redirect hops), Six Eyes signals (per-sensor calibration, velocity, SimHash, clustering, time-decay adaptive focus, Bayesian Surprise & Novelty, RRF fusion, cross-source corroboration, BM25), epistemic prompt parsing (EN/TH) & anti-slop linter, Algolia subtree discussions, race-free LLM failover, `GojoAgentToolkit` (10 tools, multi-framework schemas, dispatch), MCP prompts/resources (10 tools, 3 prompts, 3 resources), CLI supercommands, and briefing workflows must pass.

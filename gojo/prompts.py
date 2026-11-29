@@ -10,6 +10,22 @@ from __future__ import annotations
 
 from .types import SummaryType
 
+BANNED_SLOP_PHRASES: tuple[str, ...] = (
+    "From the title alone",
+    "I only have the title",
+    "It is important to note",
+    "In today's world",
+    "In conclusion",
+    "delve",
+    "landscape",
+    "leverage",
+    "robust",
+    "synergy",
+    "game-changer",
+    "at the end of the day",
+    "Let's unpack",
+)
+
 
 def normalize_summary_type(raw: str) -> SummaryType:
     s = (raw or "quick").strip().lower()
@@ -45,7 +61,8 @@ def build_digest_system_prompt(
     )
 
     structure = (
-        "Output GitHub-flavored Markdown with this structure:\n"
+        "Output GitHub-flavored Markdown with these exact headings "
+        "(keep the Markdown headings in English or the standard Thai equivalents so downstream parsers stay exact):\n"
         "## Summary\n"
         "(main narrative — follow the mode below; lead with the most useful facts)\n"
         f"{discussion_sections}"
@@ -57,45 +74,37 @@ def build_digest_system_prompt(
         "(one line: practical angle or caveat for builders; concrete, no hype)\n"
     )
 
+    banned_list = ", ".join(f'"{phrase}"' for phrase in BANNED_SLOP_PHRASES)
     voice = (
         "Voice: confident editor briefing a colleague—concrete nouns, varied sentence length, no lecture tone.\n"
-        "Anti-slop: do not use these (or close variants): "
-        "\"From the title alone\", \"I only have the title\", \"It is important to note\", "
-        "\"In today's world\", \"In conclusion\", "
-        "\"delve\", \"landscape\" (figurative), \"leverage\", \"robust\", \"synergy\", \"game-changer\", "
-        "\"at the end of the day\", \"Let's unpack\".\n"
+        f"Anti-slop: do not use these (or close variants): {banned_list}.\n"
         "When the input is thin, state limits in one direct sentence—no performative hedging or filler lists.\n"
-        "Do not mention AI, models, or prompts. No meta disclaimers about \"lack of data\" unless the source truly "
-        "offers nothing beyond a title; then one honest line only.\n"
+        "Do not mention AI, models, or prompts.\n"
     )
 
     length_policy = (
-        "Length policy: scale to the source. Long or detailed article text → long Summary (often "
-        "roughly 350–900 words in the Summary section alone when substance supports it—multiple paragraphs, "
-        "concrete detail). Medium article → several paragraphs. Do not compress a rich article into a few "
-        "short sentences; a reader who skips the link should still understand what happened and why it matters. "
-        "When the input is only a title or a few lines, stay short and honest.\n"
+        "Length policy: scale to both the requested mode and source density. "
+        "Do not pad thin inputs with filler, and do not over-compress deep technical reporting when in Technical mode.\n"
     )
 
     mode_lines: dict[SummaryType, str] = {
         "quick": (
-            "Summary mode: **Quick** — still means readable, not tiny. When the body is available, deliver a "
-            "substantive Summary: often 10–28 sentences across 2–5 paragraphs for rich reporting, with "
-            "names, numbers, mechanisms, and timeline. Prefer completeness of insight over brevity when the "
-            "source is long. When the source is thin, keep it short and factual."
+            "Summary mode: **Quick** — tight, high-signal technical brief (roughly 120–260 words across 2–3 "
+            "focused paragraphs when full article text is available). Lead with names, numbers, and mechanisms; "
+            "skip fluff. When the source is thin, stay short and factual."
         ),
         "technical": (
-            "Summary mode: **Technical** — go deep where the source supports it: stack, APIs, versions, CVE IDs, "
-            "benchmarks, migration or rollout notes when present. Use as many paragraphs as needed; do not stop "
-            "early while important details remain in the source. Keep subsections scannable."
+            "Summary mode: **Technical** — go deep where the source supports it (often 350–900 words for rich "
+            "articles): stack, APIs, versions, CVE IDs, benchmarks, migration or rollout notes when present. "
+            "Keep subsections scannable."
         ),
         "bullet": (
             "Summary mode: **Bullet** — use bullets in the Summary section; sub-bullets allowed for nested facts; "
-            "use many bullets when the article is long or dense—match list length to source density."
+            "match list length to source density."
         ),
         "thai_concise": (
             "Summary mode: **Thai concise** — ภาษาไทยกระชับแต่ครบความ ตามความยาวของต้นฉบับ "
-            "แบ่งย่อหน้าตามโครงสร้างด้านบนอย่างชัดเจนและสละสลวย"
+            "ใช้หัวข้อ Markdown ตามโครงสร้างด้านบน (ภาษาอังกฤษหรือหัวข้อไทยมาตรฐาน เช่น ### ทำไมเรื่องนี้ถึงสำคัญ / ### ประเด็นสำคัญ / ### ข้อสังเกต Gojo)"
         ),
     }
 
@@ -159,14 +168,15 @@ def build_digest_user_message(
 
 
 def build_briefing_system_prompt(*, locale: str = "en") -> str:
-    """System prompt for multi-story executive technical briefings."""
+    """System prompt for multi-sensor executive technical briefings."""
     base_lang = f"Write in the language matching locale '{locale}' (ISO-style, e.g. 'th' for Thai, 'en' for English)."
+    banned_list = ", ".join(f'"{phrase}"' for phrase in BANNED_SLOP_PHRASES)
     return (
-        "You are an executive technology editor delivering an authoritative, high-density briefing on top tech developments.\n"
+        "You are an executive technology editor delivering an authoritative, high-density briefing on top multi-sensor tech developments.\n"
         f"{base_lang}\n"
         "Voice: confident editor briefing technical leaders—concrete facts, numbers, mechanisms, and cross-cutting implications.\n"
-        "Anti-slop: banned terms: \"delve\", \"landscape\", \"robust\", \"leverage\", \"synergy\", \"game-changer\", \"In today's world\".\n\n"
-        "Output GitHub-flavored Markdown with this exact structure:\n"
+        f"Anti-slop: banned terms: {banned_list}.\n\n"
+        "Output GitHub-flavored Markdown with this structure (keep the top-level Markdown headings clear and scannable):\n"
         "# Executive Technology Briefing\n\n"
         "## Key Themes & Macro Shifts\n"
         "(2-3 paragraphs synthesizing the overarching narratives across these stories, highlighting security boundaries, AI developments, or infrastructure realities)\n\n"
@@ -174,7 +184,7 @@ def build_briefing_system_prompt(*, locale: str = "en") -> str:
         "(Group the stories into 3-4 thematic categories like: Security & Privacy, AI & Models, Systems & Embedded, Web & Platforms)\n"
         "For each category:\n"
         "### [Category Name]\n"
-        "- **[Story Title]** (Score: X, Comments: Y)\n"
+        "- **[Story Title]** (Score: X, Comments/Activity: Y)\n"
         "  - Core fact & mechanism (1-2 tight sentences)\n"
         "  - Industry impact or engineering takeaway\n\n"
         "## Actionable Takeaways for Builders\n"

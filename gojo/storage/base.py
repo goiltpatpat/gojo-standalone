@@ -4,11 +4,62 @@ Abstract storage backend interface for artifacts and feed cache.
 
 from __future__ import annotations
 
+import math
+import re
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..types import DigestArtifact, DigestFeedItem
+
+
+def _term_matches_haystack(term: str, haystack: str) -> bool:
+    """Match ASCII terms with word boundaries (preserving c++/c#) so 'ai' never matches 'email'."""
+    if not term:
+        return False
+    # For non-ASCII (e.g., Thai/CJK without spaces), fall back to substring match
+    if not term.isascii():
+        return term in haystack
+    # Build boundary-aware pattern: no alphanumeric/underscore immediately before;
+    # after, only enforce non-alphanumeric if the term ends with an alphanumeric char.
+    escaped = re.escape(term)
+    suffix = r"(?![a-z0-9_])" if term[-1].isalnum() else r"(?![a-z0-9_+#])"
+    pattern = rf"(?<![a-z0-9_]){escaped}{suffix}"
+    return re.search(pattern, haystack) is not None
+
+
+def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
+    """Pure-Python cosine similarity between two dense vectors."""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a <= 0.0 or norm_b <= 0.0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+def rrf_fuse_artifacts(
+    lexical_hits: list[DigestArtifact],
+    vector_hits: list[DigestArtifact],
+    *,
+    limit: int = 10,
+    rrf_k: int = 60,
+    lexical_weight: float = 1.0,
+    vector_weight: float = 1.0,
+) -> list[DigestArtifact]:
+    """Reciprocal Rank Fusion (RRF) over lexical (FTS5) and vector search results."""
+    by_id: dict[str, DigestArtifact] = {}
+    scores: dict[str, float] = {}
+    for rank, art in enumerate(lexical_hits, start=1):
+        by_id[art.id] = art
+        scores[art.id] = scores.get(art.id, 0.0) + lexical_weight / (rrf_k + rank)
+    for rank, art in enumerate(vector_hits, start=1):
+        by_id[art.id] = art
+        scores[art.id] = scores.get(art.id, 0.0) + vector_weight / (rrf_k + rank)
+    ranked_ids = sorted(scores.keys(), key=lambda aid: scores[aid], reverse=True)
+    return [by_id[aid] for aid in ranked_ids[:limit]]
 
 
 def parse_topic_clauses(topic: str) -> list[list[str]]:
@@ -32,11 +83,11 @@ def parse_topic_clauses(topic: str) -> list[list[str]]:
 def matches_topic_clauses(
     title: str | None, url: str | None, clauses: list[list[str]]
 ) -> bool:
-    """Return True if any clause has all of its terms present in title or url."""
+    """Return True if any clause has all of its terms present (boundary-aware) in title or url."""
     if not clauses:
         return False
     haystack = f"{title or ''} {url or ''}".lower()
-    return any(all(term in haystack for term in clause) for clause in clauses)
+    return any(all(_term_matches_haystack(term, haystack) for term in clause) for clause in clauses)
 
 
 def parse_iso_utc(raw: str | None) -> datetime | None:
@@ -71,6 +122,21 @@ def build_topic_timeline(
     else:
         ref_now = ref_now.astimezone(timezone.utc)
 
+    cutoff = ref_now - timedelta(days=window_days) if window_days > 0 else ref_now
+    midpoint = cutoff + timedelta(days=window_days / 2.0) if window_days > 0 else ref_now
+
+    filtered_artifacts: list[DigestArtifact] = []
+    for art in artifacts:
+        if art.created_at is not None and window_days > 0:
+            art_dt = (
+                art.created_at.replace(tzinfo=timezone.utc)
+                if art.created_at.tzinfo is None
+                else art.created_at.astimezone(timezone.utc)
+            )
+            if art_dt < cutoff:
+                continue
+        filtered_artifacts.append(art)
+
     archived_takeaways = [
         {
             "artifact_id": art.id,
@@ -80,7 +146,7 @@ def build_topic_timeline(
             "key_takeaway": str(art.summary_extra.get("key_takeaway") or ""),
             "community_consensus": str(art.summary_extra.get("community_consensus") or ""),
         }
-        for art in artifacts[: max(0, min(limit, 15))]
+        for art in filtered_artifacts[: max(0, min(limit, 15))]
     ]
 
     if not clauses or window_days <= 0 or limit <= 0:
@@ -97,14 +163,14 @@ def build_topic_timeline(
             "archived_takeaways": archived_takeaways,
         }
 
-    cutoff = ref_now - timedelta(days=window_days)
-    midpoint = cutoff + timedelta(days=window_days / 2.0)
-
     matched: list[tuple[datetime, int, dict[str, Any]]] = []
+    has_older_db_history = False
     for seq, snap in enumerate(snapshots):
         seen_dt = parse_iso_utc(snap.get("seen_at"))
         if seen_dt is None or seen_dt < cutoff:
             continue
+        if seen_dt < midpoint:
+            has_older_db_history = True
         if not matches_topic_clauses(snap.get("title"), snap.get("url"), clauses):
             continue
         matched.append((seen_dt, seq, snap))
@@ -189,7 +255,7 @@ def build_topic_timeline(
     if distinct_stories < 2:
         trend_direction = "insufficient_data"
     elif older_count == 0:
-        trend_direction = "rising"
+        trend_direction = "rising" if has_older_db_history else "insufficient_data"
     elif newer_count == 0:
         trend_direction = "cooling"
     else:
@@ -295,3 +361,67 @@ class StorageBackend(ABC):
     @abstractmethod
     async def get_recent_interest_corpus(self, *, limit: int = 40) -> list[dict[str, str]]:
         """Return recent summarized artifacts as a lightweight corpus for adaptive focus."""
+
+    async def get_artifacts_by_external_ids(
+        self, external_ids: list[str], *, feed_provider: str = "hn"
+    ) -> dict[str, list[DigestArtifact]]:
+        """Batch-fetch stored artifacts for a list of external_ids (avoids N+1 lookups)."""
+        _ = (external_ids, feed_provider)
+        return {}
+
+    async def prune_old_snapshots(self, *, max_age_days: int = 90) -> int:
+        """Delete story snapshots older than `max_age_days` and return count deleted."""
+        _ = max_age_days
+        return 0
+
+    async def save_artifact_embedding(
+        self, artifact_id: str, embedding: list[float]
+    ) -> None:
+        """Persist a dense embedding vector for hybrid semantic search."""
+        _ = (artifact_id, embedding)
+        return None
+
+    async def search_artifacts_hybrid(
+        self,
+        query: str,
+        *,
+        query_embedding: list[float] | None = None,
+        limit: int = 10,
+    ) -> list[DigestArtifact]:
+        """Hybrid lexical + dense vector search fused with Reciprocal Rank Fusion (RRF)."""
+        _ = query_embedding
+        return await self.search_artifacts(query, limit=limit)
+
+    async def record_entity_mentions(
+        self,
+        *,
+        external_id: str,
+        feed_provider: str = "hn",
+        entities: list[str],
+        relations: list[tuple[str, str, str]] | None = None,
+        sentiment: str = "neutral",
+        seen_at: str | None = None,
+    ) -> int:
+        """Record entity sightings and optional (src, relation, dst) edges into the Temporal Knowledge Graph."""
+        _ = (external_id, feed_provider, entities, relations, sentiment, seen_at)
+        return 0
+
+    async def get_entity_graph_pulse(
+        self,
+        *,
+        entity: str | None = None,
+        days: int = 30,
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        """Query the Entity Temporal Knowledge Graph for top entities, relations, and co-occurrence bursts."""
+        return {
+            "entity": entity,
+            "window_days": days,
+            "top_entities": [],
+            "relations": [],
+            "cooccurrence_bursts": [],
+        }
+
+    async def close(self) -> None:
+        """Optional resource cleanup hook."""
+        return None

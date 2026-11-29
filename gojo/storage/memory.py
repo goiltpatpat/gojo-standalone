@@ -4,23 +4,36 @@ In-memory storage backend for testing and zero-file ephemeral runs.
 
 from __future__ import annotations
 
+import copy
 import re
 import time
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from itertools import combinations
 from typing import Any
 
 from ..types import DigestArtifact, DigestFeedItem
-from .base import StorageBackend, build_topic_timeline, parse_topic_clauses
+from .base import (
+    StorageBackend,
+    build_topic_timeline,
+    cosine_similarity,
+    parse_iso_utc,
+    parse_topic_clauses,
+    rrf_fuse_artifacts,
+)
 
 
 class MemoryStorage(StorageBackend):
-    """Stores artifacts, feed cache, and story snapshots in process memory."""
+    """Stores artifacts, feed cache, snapshots, embeddings, and entity TKG in process memory."""
 
     def __init__(self) -> None:
         self._artifacts_by_fp: dict[str, DigestArtifact] = {}
         self._artifacts_by_id: dict[str, DigestArtifact] = {}
         self._feed_cache: dict[str, tuple[float, dict[str, Any]]] = {}
         self._snapshots: dict[str, list[dict[str, Any]]] = {}
+        self._embeddings: dict[str, list[float]] = {}
+        self._entity_mentions: list[dict[str, Any]] = []
+        self._entity_edges: list[dict[str, Any]] = []
 
     @property
     def layer_name(self) -> str:
@@ -35,7 +48,7 @@ class MemoryStorage(StorageBackend):
     async def save_artifact(self, artifact: DigestArtifact) -> DigestArtifact:
         existing = self._artifacts_by_fp.get(artifact.fingerprint)
         if existing is not None and existing.id != artifact.id:
-            self._artifacts_by_id.pop(existing.id, None)
+            artifact = artifact.model_copy(update={"id": existing.id})
         self._artifacts_by_fp[artifact.fingerprint] = artifact
         self._artifacts_by_id[artifact.id] = artifact
         return artifact
@@ -51,7 +64,7 @@ class MemoryStorage(StorageBackend):
         if time.time() > expires_at:
             del self._feed_cache[key]
             return None
-        return data
+        return copy.deepcopy(data)
 
     async def set_feed_cache(
         self,
@@ -115,6 +128,7 @@ class MemoryStorage(StorageBackend):
             ext_id = str(item.external_id)
             snap = {
                 "external_id": ext_id,
+                "feed_provider": str(item.feed_provider or "hn"),
                 "feed_id": feed_id,
                 "rank": rank,
                 "score": item.score,
@@ -127,7 +141,7 @@ class MemoryStorage(StorageBackend):
         return len(items)
 
     async def get_latest_snapshots(
-        self, external_ids: list[str]
+        self, external_ids: list[str], *, feed_provider: str | None = None
     ) -> dict[str, dict[str, Any]]:
         if not external_ids:
             return {}
@@ -135,15 +149,24 @@ class MemoryStorage(StorageBackend):
         for ext_id in external_ids:
             key = str(ext_id)
             history = self._snapshots.get(key)
-            if history:
-                latest = history[-1]
-                result[key] = {
-                    "rank": latest["rank"],
-                    "score": latest["score"],
-                    "descendants": latest["descendants"],
-                    "seen_at": latest["seen_at"],
-                    "feed_id": latest["feed_id"],
-                }
+            if not history:
+                continue
+            filtered = (
+                [s for s in history if s.get("feed_provider", "hn") == feed_provider]
+                if feed_provider
+                else history
+            )
+            if not filtered:
+                continue
+            latest = max(filtered, key=lambda s: str(s.get("seen_at") or ""))
+            result[key] = {
+                "rank": latest["rank"],
+                "score": latest["score"],
+                "descendants": latest["descendants"],
+                "seen_at": latest["seen_at"],
+                "feed_id": latest["feed_id"],
+                "feed_provider": latest.get("feed_provider", "hn"),
+            }
         return result
 
     async def get_topic_timeline(
@@ -193,3 +216,191 @@ class MemoryStorage(StorageBackend):
             }
             for art in recent
         ]
+
+    async def get_artifacts_by_external_ids(
+        self, external_ids: list[str], *, feed_provider: str = "hn"
+    ) -> dict[str, list[DigestArtifact]]:
+        wanted = {str(e) for e in external_ids if e}
+        if not wanted:
+            return {}
+        out: dict[str, list[DigestArtifact]] = {}
+        for art in self._artifacts_by_id.values():
+            if art.feed_provider == feed_provider and art.external_id in wanted:
+                out.setdefault(art.external_id, []).append(art)
+        return out
+
+    async def prune_old_snapshots(self, *, max_age_days: int = 90) -> int:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, max_age_days))
+        removed = 0
+        for ext_id in list(self._snapshots.keys()):
+            kept = []
+            for snap in self._snapshots[ext_id]:
+                dt = parse_iso_utc(snap.get("seen_at"))
+                if dt is not None and dt < cutoff:
+                    removed += 1
+                else:
+                    kept.append(snap)
+            if kept:
+                self._snapshots[ext_id] = kept
+            else:
+                del self._snapshots[ext_id]
+        return removed
+
+    async def save_artifact_embedding(
+        self, artifact_id: str, embedding: list[float]
+    ) -> None:
+        if artifact_id and embedding:
+            self._embeddings[str(artifact_id)] = [float(x) for x in embedding]
+
+    async def search_artifacts_hybrid(
+        self,
+        query: str,
+        *,
+        query_embedding: list[float] | None = None,
+        limit: int = 10,
+    ) -> list[DigestArtifact]:
+        lexical = await self.search_artifacts(query, limit=max(limit * 2, 10))
+        if not query_embedding or not self._embeddings:
+            return lexical[:limit]
+        scored: list[tuple[float, DigestArtifact]] = []
+        for art_id, vec in self._embeddings.items():
+            art = self._artifacts_by_id.get(art_id)
+            if art is None:
+                continue
+            sim = cosine_similarity(query_embedding, vec)
+            if sim > 0.0:
+                scored.append((sim, art))
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        vec_hits = [art for _, art in scored[: max(limit * 2, 10)]]
+        return rrf_fuse_artifacts(lexical, vec_hits, limit=limit)
+
+    async def record_entity_mentions(
+        self,
+        *,
+        external_id: str,
+        feed_provider: str = "hn",
+        entities: list[str],
+        relations: list[tuple[str, str, str]] | None = None,
+        sentiment: str = "neutral",
+        seen_at: str | None = None,
+    ) -> int:
+        clean_ents = list(dict.fromkeys(e.strip().lower() for e in entities if e and e.strip()))
+        if not clean_ents:
+            return 0
+        ts = seen_at or datetime.now(timezone.utc).isoformat()
+        for ent in clean_ents:
+            self._entity_mentions.append(
+                {
+                    "entity": ent,
+                    "external_id": str(external_id),
+                    "feed_provider": feed_provider,
+                    "sentiment": sentiment,
+                    "seen_at": ts,
+                }
+            )
+        # Auto co-occurrence edges between distinct entities in the same story
+        for a, b in combinations(sorted(clean_ents[:10]), 2):
+            self._entity_edges.append(
+                {
+                    "src": a,
+                    "relation": "co_occurs_with",
+                    "dst": b,
+                    "external_id": str(external_id),
+                    "sentiment": sentiment,
+                    "seen_at": ts,
+                }
+            )
+        for src, rel, dst in relations or []:
+            s, r, d = src.strip().lower(), rel.strip().lower(), dst.strip().lower()
+            if s and r and d and s != d:
+                self._entity_edges.append(
+                    {
+                        "src": s,
+                        "relation": r,
+                        "dst": d,
+                        "external_id": str(external_id),
+                        "sentiment": sentiment,
+                        "seen_at": ts,
+                    }
+                )
+        return len(clean_ents)
+
+    async def get_entity_graph_pulse(
+        self,
+        *,
+        entity: str | None = None,
+        days: int = 30,
+        limit: int = 15,
+    ) -> dict[str, Any]:
+        window_days = max(1, int(days))
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(days=window_days)
+        recent_cutoff = now - timedelta(days=max(1, window_days // 4))
+
+        mentions = [
+            m
+            for m in self._entity_mentions
+            if (dt := parse_iso_utc(m.get("seen_at"))) is not None and dt >= cutoff
+        ]
+        edges = [
+            e
+            for e in self._entity_edges
+            if (dt := parse_iso_utc(e.get("seen_at"))) is not None and dt >= cutoff
+        ]
+
+        counts: Counter[str] = Counter()
+        recent_counts: Counter[str] = Counter()
+        for m in mentions:
+            ent = m["entity"]
+            counts[ent] += 1
+            dt = parse_iso_utc(m.get("seen_at"))
+            if dt is not None and dt >= recent_cutoff:
+                recent_counts[ent] += 1
+
+        top_entities = [
+            {
+                "entity": ent,
+                "mentions": cnt,
+                "recent_mentions": recent_counts.get(ent, 0),
+                "momentum_ratio": round(recent_counts.get(ent, 0) / max(cnt, 1), 3),
+            }
+            for ent, cnt in counts.most_common(limit)
+        ]
+
+        target = entity.strip().lower() if entity and entity.strip() else None
+        rel_counter: Counter[tuple[str, str, str]] = Counter()
+        co_recent: Counter[tuple[str, str]] = Counter()
+        co_total: Counter[tuple[str, str]] = Counter()
+        for e in edges:
+            src, rel, dst = e["src"], e["relation"], e["dst"]
+            if target and target not in (src, dst):
+                continue
+            rel_counter[(src, rel, dst)] += 1
+            if rel == "co_occurs_with":
+                pair = (src, dst)
+                co_total[pair] += 1
+                dt = parse_iso_utc(e.get("seen_at"))
+                if dt is not None and dt >= recent_cutoff:
+                    co_recent[pair] += 1
+
+        relations = [
+            {"src": s, "relation": r, "dst": d, "weight": w}
+            for (s, r, d), w in rel_counter.most_common(limit)
+        ]
+        bursts = [
+            {
+                "pair": [a, b],
+                "total_cooccurrences": co_total[(a, b)],
+                "recent_cooccurrences": co_recent[(a, b)],
+                "burst_ratio": round(co_recent[(a, b)] / max(co_total[(a, b)], 1), 3),
+            }
+            for (a, b), _ in co_recent.most_common(limit)
+            if co_recent[(a, b)] >= 1
+        ]
+        return {
+            "entity": target,
+            "window_days": window_days,
+            "top_entities": top_entities,
+            "relations": relations,
+            "cooccurrence_bursts": bursts,
+        }

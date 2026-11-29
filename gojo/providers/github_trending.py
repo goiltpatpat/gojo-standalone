@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -19,6 +20,7 @@ from .base import FeedSource
 
 _GITHUB_API_BASE = "https://api.github.com"
 _GITHUB_SEARCH_CAP = 1000
+_GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def _parse_iso_datetime(value: Any) -> datetime | None:
@@ -81,6 +83,16 @@ class GitHubTrendingFeedSource(FeedSource):
             await self._client.aclose()
         self._client = None
 
+    def _retry_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            ra = response.headers.get("Retry-After")
+            if ra:
+                try:
+                    return max(0.0, min(float(ra), 5.0))
+                except ValueError:
+                    pass
+        return self._retry_backoff_s * (2**attempt)
+
     async def _get_json(
         self,
         client: httpx.AsyncClient,
@@ -88,7 +100,7 @@ class GitHubTrendingFeedSource(FeedSource):
         *,
         params: dict[str, Any] | None = None,
     ) -> Any:
-        """GET JSON with lightweight exponential-backoff retry on timeouts, 429, and 5xx."""
+        """GET JSON with exponential-backoff retry on timeouts, 429, GH 403 rate-limit, and 5xx."""
         last_exc: Exception | None = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -97,23 +109,25 @@ class GitHubTrendingFeedSource(FeedSource):
                 else:
                     r = await client.get(url)
                 status = getattr(r, "status_code", None)
-                if isinstance(status, int) and (status == 429 or 500 <= status < 600):
+                is_gh_rate_limit = (
+                    status == 403
+                    and str(getattr(r, "headers", {}).get("X-RateLimit-Remaining", "")).strip() == "0"
+                )
+                if isinstance(status, int) and (
+                    status == 429 or is_gh_rate_limit or 500 <= status < 600
+                ):
                     if attempt < self._max_retries:
-                        await asyncio.sleep(self._retry_backoff_s * (2**attempt))
+                        await asyncio.sleep(self._retry_delay(attempt, r))
                         continue
                 r.raise_for_status()
                 return r.json()
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                code = exc.response.status_code if exc.response is not None else 0
-                if (code == 429 or 500 <= code < 600) and attempt < self._max_retries:
-                    await asyncio.sleep(self._retry_backoff_s * (2**attempt))
-                    continue
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < self._max_retries:
-                    await asyncio.sleep(self._retry_backoff_s * (2**attempt))
+                    await asyncio.sleep(self._retry_delay(attempt))
                     continue
                 raise
 
@@ -155,13 +169,38 @@ class GitHubTrendingFeedSource(FeedSource):
             has_more = len(items) >= per_page
         return items, has_more
 
+    @staticmethod
+    def _validate_repo_path(external_id: str) -> str:
+        repo_path = str(external_id or "").strip().lstrip("/")
+        if not _GITHUB_REPO_RE.fullmatch(repo_path) or ".." in repo_path:
+            raise ValueError(f"Invalid GitHub repository external_id: {external_id!r}")
+        return repo_path
+
     async def get_item(self, *, external_id: str) -> dict[str, Any] | None:
         """Fetch single repository details by full_name (owner/repo)."""
+        repo_path = self._validate_repo_path(external_id)
         client = self._get_client()
-        repo_path = external_id.strip().lstrip("/")
         url = f"{_GITHUB_API_BASE}/repos/{repo_path}"
         data = await self._get_json(client, url)
         return data if isinstance(data, dict) else None
+
+    async def fetch_repo_context(self, external_id: str, *, max_chars: int = 4000) -> str:
+        """Fetch repository README plaintext via GitHub API for rich summarization."""
+        try:
+            repo_path = self._validate_repo_path(external_id)
+            client = self._get_client()
+            url = f"{_GITHUB_API_BASE}/repos/{repo_path}/readme"
+            r = await client.get(url, headers={"Accept": "application/vnd.github.raw+json"})
+            if r.status_code != 200:
+                return ""
+            text = (r.text or "").strip()
+            if not text:
+                return ""
+            if len(text) > max_chars:
+                text = text[: max_chars - 3].rstrip() + "..."
+            return f"--- GitHub Repository README ({repo_path}) ---\n\n{text}"
+        except Exception:
+            return ""
 
     def _to_feed_item(self, repo: dict[str, Any]) -> DigestFeedItem:
         full_name = str(repo.get("full_name", ""))

@@ -26,6 +26,7 @@ import sys
 from .agent_tools import (
     filter_items_by_query,
     format_deep_dive_for_agent,
+    format_entity_graph_for_agent,
     format_radar_for_agent,
     format_topic_pulse_for_agent,
 )
@@ -113,11 +114,16 @@ async def _run_cli(args: argparse.Namespace) -> None:
                 res = res.model_copy(update={"items": items})
 
             if args.json:
-                print(json.dumps(res.model_dump(mode="json"), indent=2, ensure_ascii=False))
+                print(json.dumps(res.model_dump(mode="json", exclude={"items": {"__all__": {"raw"}}}), indent=2, ensure_ascii=False))
             else:
                 focus_note = f" | Focus: '{focus.strip()}'" if focus and focus.strip() else ""
+                sensor_title = (
+                    "Lobste.rs"
+                    if feed_id.startswith("lobsters_")
+                    else ("GitHub Trending" if feed_id == "github_trending" else "Hacker News")
+                )
                 print(
-                    f"--- Hacker News ({feed_id.upper()}) Page {res.page} "
+                    f"--- {sensor_title} ({feed_id.upper()}) Page {res.page} "
                     f"[Cache: {res.completion.cache_layer}]{focus_note} ---"
                 )
                 _print_items(res.items)
@@ -188,6 +194,7 @@ async def _run_cli(args: argparse.Namespace) -> None:
                 model=args.model,
                 force_regenerate=args.force,
                 include_comments=getattr(args, "comments", True),
+                feed_provider=getattr(args, "provider", "hn"),
             )
             if args.json:
                 print(json.dumps(res.model_dump(mode="json"), indent=2, ensure_ascii=False))
@@ -317,6 +324,17 @@ async def _run_cli(args: argparse.Namespace) -> None:
             else:
                 print(format_topic_pulse_for_agent(res))
 
+        elif args.command == "entity-graph":
+            res = await svc.entity_graph_pulse(
+                entity=args.entity,
+                days=args.days,
+                limit=args.limit,
+            )
+            if args.json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                print(format_entity_graph_for_agent(res))
+
         elif args.command == "hn-archive":
             items = await svc.search_hn_archive(
                 query=args.query,
@@ -368,6 +386,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Gojo Standalone Six Eyes CLI")
     subparsers = parser.add_subparsers(dest="command")
     feed_choices = list(SUPPORTED_FEED_VARIANTS) + [
+        "hn_top",
+        "hn_new",
+        "hn_best",
+        "hn_ask",
+        "hn_show",
         "lobsters_hot",
         "lobsters_new",
         "github_trending",
@@ -404,7 +427,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     # summarize
     p_sum = subparsers.add_parser("summarize", help="Generate or fetch AI summary for a story")
-    p_sum.add_argument("story_id", help="Hacker News story ID")
+    p_sum.add_argument("story_id", help="Story ID (HN numeric ID, Lobste.rs short_id, or GitHub owner/repo)")
+    p_sum.add_argument(
+        "--provider",
+        choices=["hn", "lobsters", "github"],
+        default="hn",
+        help="Sensor provider for the story ID (default: hn)",
+    )
     p_sum.add_argument(
         "--type",
         choices=["quick", "technical", "bullet", "thai_concise"],
@@ -486,6 +515,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pulse.add_argument("--days", type=int, default=30, help="Lookback window in days (default: 30)")
     p_pulse.add_argument("--limit", type=int, default=50, help="Maximum timeline stories to return")
     p_pulse.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # entity-graph
+    p_eg = subparsers.add_parser(
+        "entity-graph",
+        help="Inspect the Six Eyes SQLite-native Entity Temporal Knowledge Graph and co-occurrence bursts",
+    )
+    p_eg.add_argument("entity", nargs="?", default=None, help="Optional canonical entity filter (e.g. rust, sqlite)")
+    p_eg.add_argument("--days", type=int, default=30, help="Lookback window in days (default: 30)")
+    p_eg.add_argument("--limit", type=int, default=15, help="Maximum entities/bursts to return")
+    p_eg.add_argument("--json", action="store_true", help="Output structured JSON")
 
     # hn-archive
     p_hn_arch = subparsers.add_parser(

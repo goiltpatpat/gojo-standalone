@@ -222,6 +222,20 @@ _PROFILE_STOPWORDS: frozenset[str] = _STOPWORDS | frozenset(
         "www",
         "year",
         "years",
+        "system",
+        "systems",
+        "data",
+        "code",
+        "model",
+        "models",
+        "performance",
+        "open",
+        "source",
+        "software",
+        "server",
+        "api",
+        "memory",
+        "users",
     }
 )
 
@@ -258,35 +272,78 @@ def compute_story_signals(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """
-    Compute HN gravity-normalized velocity, debate_ratio, and deterministic signal_badges.
+    Compute per-sensor calibrated gravity velocity, debate_ratio, and deterministic signal_badges.
 
     Formulas:
       - velocity = max(score - 1, 0) / ((age_hours + 2.0) ** 1.8)
-      - debate_ratio = descendants / max(score, 1)
+      - debate_ratio = descendants / max(score, 1) (disabled for GitHub where descendants=forks)
     """
     ref_now = _utc_now(now)
+    provider = (item.feed_provider or "hn").strip().lower()
     score = max(int(item.score or 0), 0)
     descendants = max(int(item.descendants or 0), 0)
 
     if item.time is not None:
         age_hours = max((ref_now.timestamp() - float(item.time)) / 3600.0, 0.0)
+    elif item.created_at is not None:
+        dt = (
+            item.created_at.replace(tzinfo=timezone.utc)
+            if item.created_at.tzinfo is None
+            else item.created_at.astimezone(timezone.utc)
+        )
+        age_hours = max((ref_now.timestamp() - dt.timestamp()) / 3600.0, 0.0)
     else:
         age_hours = 0.0
 
     velocity = max(score - 1, 0) / ((age_hours + 2.0) ** 1.8)
-    debate_ratio = descendants / max(score, 1)
+    # GitHub Trending maps forks_count -> descendants, which is NOT discussion debate
+    debate_ratio = 0.0 if provider == "github" else (descendants / max(score, 1))
 
     badges: list[str] = []
-    if velocity >= 15.0:
-        badges.append("breakout")
-    elif velocity >= 5.0:
-        badges.append("rising")
+    if provider == "lobsters":
+        # Lobste.rs has ~4-5x smaller voting scale than HN
+        if velocity >= 3.5:
+            badges.append("breakout")
+        elif velocity >= 1.2:
+            badges.append("rising")
+        if descendants >= 8 and debate_ratio >= 0.75:
+            badges.append("high-debate")
+        if (
+            age_hours >= 12.0
+            and (score >= 25 or descendants >= 15)
+            and "breakout" not in badges
+            and "rising" not in badges
+        ):
+            badges.append("slow-burn")
+    elif provider == "github":
+        if velocity >= 25.0:
+            badges.append("breakout")
+        elif velocity >= 8.0:
+            badges.append("rising")
+        if (
+            age_hours >= 24.0
+            and score >= 500
+            and "breakout" not in badges
+            and "rising" not in badges
+        ):
+            badges.append("slow-burn")
+    else:
+        # Hacker News calibrated thresholds
+        if velocity >= 15.0:
+            badges.append("breakout")
+        elif velocity >= 5.0:
+            badges.append("rising")
 
-    if descendants >= 20 and debate_ratio >= 0.75:
-        badges.append("high-debate")
+        if descendants >= 20 and debate_ratio >= 0.75:
+            badges.append("high-debate")
 
-    if age_hours >= 12.0 and (score >= 100 or descendants >= 50) and "breakout" not in badges and "rising" not in badges:
-        badges.append("slow-burn")
+        if (
+            age_hours >= 12.0
+            and (score >= 100 or descendants >= 50)
+            and "breakout" not in badges
+            and "rising" not in badges
+        ):
+            badges.append("slow-burn")
 
     return {
         "velocity": round(velocity, 4),
@@ -300,16 +357,34 @@ def enrich_items_with_signals(
     items: list[DigestFeedItem],
     now: datetime | None = None,
 ) -> list[DigestFeedItem]:
-    """Return copies of feed items populated with velocity, debate_ratio, and signal_badges."""
+    """Return copies of feed items populated with velocity, debate_ratio, sensor_percentile, and signal_badges."""
     ref_now = _utc_now(now)
+    raw_sigs = [compute_story_signals(item, now=ref_now) for item in items]
+
+    # Compute within-sensor percentile rank (0.0..1.0) so HN, Lobste.rs, and GitHub are fairly comparable
+    by_provider: dict[str, list[tuple[int, float]]] = {}
+    for idx, (item, sig) in enumerate(zip(items, raw_sigs, strict=True)):
+        prov = (item.feed_provider or "hn").strip().lower()
+        by_provider.setdefault(prov, []).append((idx, float(sig["velocity"])))
+
+    percentiles: dict[int, float] = {}
+    for entries in by_provider.values():
+        n = len(entries)
+        if n == 1:
+            percentiles[entries[0][0]] = 1.0
+            continue
+        sorted_entries = sorted(entries, key=lambda pair: (pair[1], -pair[0]))
+        for rank_idx, (orig_idx, _) in enumerate(sorted_entries):
+            percentiles[orig_idx] = round(rank_idx / max(n - 1, 1), 4)
+
     enriched: list[DigestFeedItem] = []
-    for item in items:
-        sig = compute_story_signals(item, now=ref_now)
+    for idx, (item, sig) in enumerate(zip(items, raw_sigs, strict=True)):
         enriched.append(
             item.model_copy(
                 update={
                     "velocity": sig["velocity"],
                     "debate_ratio": sig["debate_ratio"],
+                    "sensor_percentile": percentiles.get(idx, 0.5),
                     "signal_badges": sig["signal_badges"],
                 }
             )
@@ -320,8 +395,9 @@ def enrich_items_with_signals(
 def canonicalize_url(url: str) -> str:
     """
     Normalize a URL for deduplication:
-    - lowercase scheme and host
-    - strip default ports (:80, :443)
+    - lowercase scheme and host, strip www./m. prefixes
+    - strip default ports (:80, :443) safely
+    - normalize GitHub README subpaths and arXiv /pdf/ -> /abs/
     - strip tracking query params (utm_*, ref, fbclid, gclid, etc.)
     - sort remaining query params deterministically
     - strip fragments and trailing path slashes
@@ -336,13 +412,33 @@ def canonicalize_url(url: str) -> str:
     if not scheme or not hostname:
         return raw.rstrip("/")
 
-    port = parts.port
+    if hostname.startswith("www.") and len(hostname) > 4:
+        hostname = hostname[4:]
+    elif hostname.startswith("m.") and len(hostname) > 2:
+        hostname = hostname[2:]
+
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+
     if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
         netloc = f"{hostname}:{port}"
     else:
         netloc = hostname
 
     path = re.sub(r"/+", "/", parts.path or "").rstrip("/")
+
+    # Normalize GitHub repo README/tree links to repo root for cross-sensor corroboration
+    if hostname == "github.com":
+        gh_match = re.match(r"^/([^/]+/[^/]+)(?:/(?:blob|tree)/[^/]+(?:/readme(?:\.md)?)?)?$", path, flags=re.I)
+        if gh_match:
+            path = f"/{gh_match.group(1)}"
+    # Normalize arXiv /pdf/<id>.pdf to /abs/<id>
+    elif hostname == "arxiv.org":
+        arxiv_match = re.match(r"^/pdf/([^/]+?)(?:\.pdf)?$", path, flags=re.I)
+        if arxiv_match:
+            path = f"/abs/{arxiv_match.group(1)}"
 
     kept_params: list[tuple[str, str]] = []
     if parts.query:
@@ -358,7 +454,7 @@ def canonicalize_url(url: str) -> str:
 
 
 def _tokenize(text: str, *, drop_stopwords: bool = False) -> list[str]:
-    tokens = [m.group(0).lower() for m in _TOKEN_RE.finditer(text or "")]
+    tokens = [m.group(0).lower() for m in _PROFILE_TOKEN_RE.finditer(text or "")]
     if drop_stopwords:
         return [t for t in tokens if len(t) >= 2 and t not in _STOPWORDS]
     return tokens
@@ -502,7 +598,7 @@ def rank_items_by_focus(
     query_terms: list[str] = []
     for phrase in phrases:
         for tok in _tokenize(phrase, drop_stopwords=False):
-            if tok not in _STOPWORDS or len(phrases) == 1:
+            if tok not in _STOPWORDS:
                 query_terms.append(tok)
 
     # Deduplicate while preserving order; fallback to raw tokens if all were stopwords
@@ -512,6 +608,20 @@ def rank_items_by_focus(
     if not unique_terms:
         return [(item, 0.0) for item in items]
 
+    term_weights = {term: 1.0 for term in unique_terms}
+    return _score_bm25_weighted(items, term_weights, phrases=phrases)
+
+
+def _score_bm25_weighted(
+    items: list[DigestFeedItem],
+    term_weights: dict[str, float],
+    *,
+    phrases: list[str] | None = None,
+) -> list[tuple[DigestFeedItem, float]]:
+    """Core weighted Okapi BM25+ scorer shared by rank_items_by_focus & weighted profiles."""
+    if not items or not term_weights:
+        return [(item, 0.0) for item in items]
+
     docs = [_extract_item_doc_tokens(item) for item in items]
     n_docs = len(docs)
     avgdl = sum(len(d) for d in docs) / max(n_docs, 1)
@@ -519,6 +629,7 @@ def rank_items_by_focus(
         return [(item, 0.0) for item in items]
 
     doc_counters = [Counter(d) for d in docs]
+    unique_terms = list(term_weights.keys())
     df: dict[str, int] = {
         term: sum(1 for c in doc_counters if c.get(term, 0) > 0)
         for term in unique_terms
@@ -535,21 +646,37 @@ def rank_items_by_focus(
             tf = counter.get(term, 0)
             if tf <= 0:
                 continue
-            # Non-negative BM25+ style IDF so single-doc / all-matching corpora still score > 0
             idf = math.log(1.0 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
             denom = tf + k1 * (1.0 - b + b * (dl / avgdl))
-            score += idf * (tf * (k1 + 1.0)) / denom
+            score += term_weights[term] * idf * (tf * (k1 + 1.0)) / denom
 
-        # Small exact multi-word phrase boost in title
-        title_lower = (item.title or "").lower()
-        for phrase in phrases:
-            if " " in phrase and phrase in title_lower:
-                score += 0.5
+        if phrases:
+            title_lower = (item.title or "").lower()
+            for phrase in phrases:
+                if " " in phrase and phrase in title_lower:
+                    score += 0.5
 
         scored.append((idx, item, round(score, 6)))
 
     scored.sort(key=lambda row: (-row[2], row[0]))
     return [(item, score) for _, item, score in scored]
+
+
+def rank_items_by_weighted_focus(
+    items: list[DigestFeedItem],
+    profile: list[tuple[str, float]],
+    *,
+    max_terms: int = 16,
+) -> list[tuple[DigestFeedItem, float]]:
+    """Rank items using normalized TF-IDF profile weights (preserves term importance)."""
+    if not items or not profile:
+        return [(item, 0.0) for item in items]
+    sliced = [(str(t).strip().lower(), float(w)) for t, w in profile[:max_terms] if t and w > 0]
+    if not sliced:
+        return [(item, 0.0) for item in items]
+    max_w = max(w for _, w in sliced) or 1.0
+    term_weights = {t: round(w / max_w, 4) for t, w in sliced}
+    return _score_bm25_weighted(items, term_weights)
 
 
 def _tokenize_profile(text: str) -> list[str]:
@@ -567,19 +694,21 @@ def build_adaptive_focus_profile(
     *,
     top_terms: int = 20,
     decay: float = 0.92,
+    half_life_days: float = 14.0,
+    now: datetime | None = None,
 ) -> list[tuple[str, float]]:
     """
     Build a weighted adaptive focus profile from newest-first local summary history.
 
-    Each corpus item is a lightweight dict (``{"title": ..., "key_takeaway": ...,
-    "source_url": ...}``). Title tokens receive weight 2.0 and ``key_takeaway`` tokens
-    receive weight 1.0, scaled by smooth recency decay (``decay ** idx``) and smooth
-    IDF weighting across documents.
+    Uses true exponential time decay (`0.5 ** (age_days / half_life_days)`) whenever
+    `created_at` is present, falling back to smooth index decay (`decay ** idx`).
     """
     if not corpus or top_terms <= 0:
         return []
 
     eff_decay = max(0.0, float(decay))
+    eff_half_life = max(1.0, float(half_life_days))
+    ref_now = _utc_now(now)
     n_docs = len(corpus)
     weighted_tf: dict[str, float] = {}
     doc_freq: Counter[str] = Counter()
@@ -588,6 +717,18 @@ def build_adaptive_focus_profile(
         if not isinstance(entry, dict):
             continue
         recency = eff_decay**idx
+        raw_created = str(entry.get("created_at") or "").strip()
+        if raw_created:
+            try:
+                dt = datetime.fromisoformat(raw_created.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                else:
+                    dt = dt.astimezone(timezone.utc)
+                age_days = max(0.0, (ref_now - dt).total_seconds() / 86400.0)
+                recency = 0.5 ** (age_days / eff_half_life)
+            except ValueError:
+                pass
         title_tokens = _tokenize_profile(str(entry.get("title") or ""))
         takeaway_tokens = _tokenize_profile(str(entry.get("key_takeaway") or ""))
         if not title_tokens and not takeaway_tokens:
@@ -695,3 +836,336 @@ def annotate_cross_source_clusters(
         )
     )
     return [summary for _, summary in annotated]
+
+
+# ---------------------------------------------------------------------------
+# Six Eyes v3.0 Super-Intelligence Primitives:
+# 1. Zero-Token Tech Entity & Alias Recognizer (feeds Entity TKG)
+# 2. Bayesian Surprise & Novelty Engine (KL Divergence + Anti-Echo-Chamber)
+# 3. Reciprocal Rank Fusion (RRF) for Multi-Sensor Radar
+# ---------------------------------------------------------------------------
+
+_CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", flags=re.I)
+
+_ENTITY_ALIASES: dict[str, str] = {
+    "k8s": "kubernetes",
+    "pg": "postgresql",
+    "postgres": "postgresql",
+    "js": "javascript",
+    "ts": "typescript",
+    "py": "python",
+    "cpp": "c++",
+    "golang": "go",
+    "wasm": "webassembly",
+    "genai": "llm",
+    "llms": "llm",
+    "chatgpt": "openai",
+    "claude": "anthropic",
+    "llama": "meta-llama",
+    "react.js": "react",
+    "reactjs": "react",
+    "next.js": "nextjs",
+    "node.js": "nodejs",
+    "sqlite3": "sqlite",
+}
+
+_CANONICAL_TECH_ENTITIES: frozenset[str] = frozenset(
+    {
+        "rust",
+        "python",
+        "go",
+        "zig",
+        "c++",
+        "c#",
+        "typescript",
+        "javascript",
+        "elixir",
+        "ocaml",
+        "haskell",
+        "swift",
+        "kotlin",
+        "linux",
+        "kernel",
+        "ebpf",
+        "systemd",
+        "nixos",
+        "freebsd",
+        "macos",
+        "android",
+        "ios",
+        "sqlite",
+        "postgresql",
+        "duckdb",
+        "redis",
+        "clickhouse",
+        "kafka",
+        "mysql",
+        "mongodb",
+        "docker",
+        "kubernetes",
+        "terraform",
+        "cloudflare",
+        "aws",
+        "gcp",
+        "azure",
+        "vercel",
+        "nginx",
+        "envoy",
+        "webassembly",
+        "webgpu",
+        "webgl",
+        "react",
+        "nextjs",
+        "nodejs",
+        "deno",
+        "bun",
+        "vite",
+        "svelte",
+        "llm",
+        "mcp",
+        "ollama",
+        "vllm",
+        "pytorch",
+        "jax",
+        "cuda",
+        "triton",
+        "onnx",
+        "gguf",
+        "openai",
+        "anthropic",
+        "gemini",
+        "deepseek",
+        "qwen",
+        "meta-llama",
+        "mistral",
+        "huggingface",
+        "langchain",
+        "rag",
+        "agents",
+        "gpu",
+        "tpu",
+        "npu",
+        "risc-v",
+        "arm64",
+        "simd",
+        "fpga",
+        "quantum",
+        "cryptography",
+        "tls",
+        "oauth",
+        "passkeys",
+        "zero-trust",
+        "git",
+        "llvm",
+        "gcc",
+        "clang",
+        "neovim",
+        "vim",
+        "emacs",
+        "vscode",
+        "tailscale",
+        "wireguard",
+        "quic",
+        "http3",
+        "grpc",
+        "graphql",
+    }
+)
+
+
+def extract_tech_entities(text: str, *, max_entities: int = 12) -> list[str]:
+    """
+    Zero-token deterministic extractor for canonical technology entities and CVEs.
+    Normalizes common aliases (k8s -> kubernetes, pg -> postgresql, cpp -> c++).
+    """
+    if not text or not text.strip():
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    for m in _CVE_RE.finditer(text):
+        cve = m.group(0).upper()
+        if cve not in seen:
+            seen.add(cve)
+            found.append(cve)
+
+    for tok in _tokenize(text, drop_stopwords=False):
+        canonical = _ENTITY_ALIASES.get(tok, tok)
+        if canonical in _CANONICAL_TECH_ENTITIES and canonical not in seen:
+            seen.add(canonical)
+            found.append(canonical)
+            if len(found) >= max_entities:
+                break
+    return found[:max_entities]
+
+
+class BayesianInterestModel:
+    """
+    Zero-token Dirichlet/Beta streaming interest model that computes KL-Divergence
+    Bayesian Surprise to reward genuinely worldview-expanding stories over echo-chamber noise.
+    """
+
+    def __init__(self, prior_strength: float = 1.0) -> None:
+        self.prior_strength = max(0.1, float(prior_strength))
+        self.counts: dict[str, float] = {}
+
+    @classmethod
+    def from_profile(cls, profile: list[tuple[str, float]]) -> BayesianInterestModel:
+        model = cls(prior_strength=1.0)
+        for term, weight in profile:
+            t = str(term or "").strip().lower()
+            if t and weight > 0:
+                model.counts[t] = model.counts.get(t, 0.0) + float(weight)
+        return model
+
+    def compute_surprise(self, tokens: list[str]) -> float:
+        """
+        Compute KL Divergence D_KL(Posterior || Prior) if the user were to read an item
+        with `tokens`. High surprise = rare/emerging combination that shifts belief state.
+        """
+        if not tokens:
+            return 0.0
+        item_tf = Counter(t for t in tokens if len(t) >= 2 and t not in _PROFILE_STOPWORDS)
+        if not item_tf:
+            return 0.0
+
+        vocab = set(self.counts.keys()) | set(item_tf.keys())
+        bg_prior = max(10.0, sum(self.counts.values()) * 0.5)
+        prior_total = bg_prior + sum(self.counts.get(t, 0.0) + self.prior_strength for t in vocab)
+        post_total = prior_total + sum(item_tf.values())
+        if prior_total <= 0.0 or post_total <= 0.0:
+            return 0.0
+
+        kl = (bg_prior / post_total) * math.log((bg_prior / post_total) / (bg_prior / prior_total))
+        for t in vocab:
+            p_prior = (self.counts.get(t, 0.0) + self.prior_strength) / prior_total
+            p_post = (self.counts.get(t, 0.0) + self.prior_strength + item_tf.get(t, 0.0)) / post_total
+            if p_post > 0.0 and p_prior > 0.0:
+                kl += p_post * math.log(p_post / p_prior)
+        # Scale smoothly into [0, 1] using 1 - exp(-kl * 4)
+        return round(min(1.0, max(0.0, 1.0 - math.exp(-max(0.0, kl) * 4.0))), 4)
+
+
+def enrich_items_with_surprise_and_novelty(
+    items: list[DigestFeedItem],
+    *,
+    profile: list[tuple[str, float]] | None = None,
+    recent_titles: list[str] | None = None,
+) -> list[DigestFeedItem]:
+    """
+    Annotate items with `surprise_score` (Bayesian KL-divergence) and `novelty_score`
+    (distance from recently seen titles in `recent_titles` or earlier items in the batch).
+    """
+    if not items:
+        return []
+
+    bayes = BayesianInterestModel.from_profile(profile or [])
+    seen_hashes: list[int] = [
+        simhash64(" ".join(_tokenize(t, drop_stopwords=True)))
+        for t in (recent_titles or [])
+        if t and t.strip()
+    ]
+    seen_hashes = [h for h in seen_hashes if h != 0]
+
+    enriched: list[DigestFeedItem] = []
+    for item in items:
+        title_tokens = _tokenize(item.title or "", drop_stopwords=True)
+        surprise = bayes.compute_surprise(title_tokens)
+
+        item_hash = simhash64(" ".join(title_tokens)) if title_tokens else 0
+        if item_hash == 0 or not seen_hashes:
+            novelty = 1.0
+        else:
+            min_dist = min(hamming_distance(item_hash, h) for h in seen_hashes)
+            # Distance >= 24 bits out of 64 -> completely novel (1.0); 0 bits -> duplicate (0.0)
+            novelty = round(min(1.0, max(0.0, min_dist / 24.0)), 4)
+
+        if item_hash != 0:
+            seen_hashes.append(item_hash)
+
+        enriched.append(
+            item.model_copy(
+                update={
+                    "surprise_score": surprise,
+                    "novelty_score": novelty,
+                }
+            )
+        )
+    return enriched
+
+
+def fuse_radar_rankings(
+    items: list[DigestFeedItem],
+    *,
+    focus_scores: dict[str, float] | None = None,
+    rrf_k: int = 60,
+    signal_weight: float = 1.2,
+    focus_weight: float = 1.4,
+    corroboration_weight: float = 1.0,
+    novelty_weight: float = 0.5,
+) -> list[DigestFeedItem]:
+    """
+    Multi-objective Reciprocal Rank Fusion (RRF) for Six Eyes Radar.
+    Combines:
+      1. Within-sensor normalized signal (sensor_percentile + velocity)
+      2. Focus / Adaptive profile relevance (BM25 score, when provided)
+      3. Cross-source corroboration badge boost
+      4. Bayesian Surprise * Novelty anti-echo-chamber boost
+    Prevents 1-point noise from beating high-signal corroborated breakouts under --focus.
+    """
+    if not items:
+        return []
+
+    def _key(it: DigestFeedItem) -> str:
+        return f"{it.feed_provider}:{it.external_id}"
+
+    # 1. Signal rank (fair across sensors via sensor_percentile, tie-break by velocity & score)
+    signal_order = sorted(
+        items,
+        key=lambda it: (
+            float(it.sensor_percentile) if it.sensor_percentile is not None else 0.5,
+            float(it.velocity or 0.0),
+            int(it.score or 0),
+        ),
+        reverse=True,
+    )
+    signal_ranks = {_key(it): idx for idx, it in enumerate(signal_order, start=1)}
+
+    # 2. Focus rank (only items with focus_score > 0 receive focus RRF boost)
+    focus_ranks: dict[str, int] = {}
+    if focus_scores:
+        matched_focus = [it for it in items if float(focus_scores.get(_key(it), 0.0)) > 0.0]
+        matched_focus.sort(
+            key=lambda it: (
+                float(focus_scores.get(_key(it), 0.0)),
+                float(it.sensor_percentile or 0.5),
+            ),
+            reverse=True,
+        )
+        focus_ranks = {_key(it): idx for idx, it in enumerate(matched_focus, start=1)}
+
+    # 3. Novelty * Surprise rank
+    nov_order = sorted(
+        items,
+        key=lambda it: (
+            float(it.novelty_score if it.novelty_score is not None else 1.0)
+            * (0.5 + 0.5 * float(it.surprise_score or 0.0)),
+            float(it.sensor_percentile or 0.5),
+        ),
+        reverse=True,
+    )
+    nov_ranks = {_key(it): idx for idx, it in enumerate(nov_order, start=1)}
+
+    scored: list[tuple[float, int, DigestFeedItem]] = []
+    for idx, it in enumerate(items):
+        k = _key(it)
+        rrf = signal_weight / (rrf_k + signal_ranks[k])
+        if k in focus_ranks:
+            rrf += focus_weight / (rrf_k + focus_ranks[k])
+        if "corroborated" in (it.signal_badges or []):
+            rrf += corroboration_weight / (rrf_k + 1)
+        rrf += novelty_weight / (rrf_k + nov_ranks[k])
+        scored.append((rrf, idx, it))
+
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    return [it for _, _, it in scored]

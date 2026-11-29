@@ -4,7 +4,7 @@
   <img src="assets/gojo_mascot.png" width="280" alt="Gojo Mascot — The Boundless Tech Intelligence Engine" />
 </p>
 
-A self-contained, production-grade tech intelligence pipeline, summarization engine, and AI agent toolkit (`gojo-hn` **v2.2.0**, PEP 561 typed). Extracted and distilled from `patzelife-plugin-agentdiscord` into a standalone, modular package powered by the **Six Eyes (Rikugan)** multi-sensor signal, adaptive focus, temporal memory, and local-first archive architecture.
+A self-contained, production-grade tech intelligence pipeline, summarization engine, and AI agent toolkit (`gojo-hn` **v2.3.0**, PEP 561 typed). Standalone, modular package powered by the **Six Eyes (Rikugan)** multi-sensor signal, RRF fusion, Bayesian Surprise, Entity Temporal Knowledge Graph, and local-first hybrid archive architecture.
 
 ---
 
@@ -90,9 +90,9 @@ gojo-standalone/
 │       ├── base.py               # StorageBackend ABC & temporal topic timeline helpers
 │       ├── memory.py             # Ephemeral In-Memory backend
 │       └── sqlite.py             # WAL SQLite backend with FTS5 archive, snapshots & topic pulse
-├── tests/                        # Automated pytest suite (114 unit tests)
+├── tests/                        # Automated pytest suite (130 unit tests)
 ├── AGENTS.md                     # Machine-readable operational contract for AI agents
-├── pyproject.toml                # v2.2.0 packaging, extras ([ai], [mcp], [docs], [all], [test], [dev])
+├── pyproject.toml                # v2.3.0 packaging, extras ([ai], [mcp], [docs], [vec], [all], [test], [dev])
 └── requirements.txt
 ```
 
@@ -293,7 +293,7 @@ asyncio.run(main())
 
 ## 🧪 Testing & CI
 
-Run the full automated test suite (114 unit tests, also verified on Python 3.10–3.12 via `.github/workflows/ci.yml`):
+Run the full automated test suite (130 unit tests, also verified on Python 3.10–3.12 via `.github/workflows/ci.yml`):
 
 ```bash
 python3 -m pytest tests -v

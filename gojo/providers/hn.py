@@ -12,6 +12,7 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import re
 from typing import Any
 
 import httpx
@@ -20,6 +21,7 @@ from ..types import DigestFeedItem
 from .base import FeedSource
 
 _HN_BASE = "https://hacker-news.firebaseio.com/v0"
+_HN_ID_RE = re.compile(r"^\d+$")
 
 SUPPORTED_FEED_VARIANTS: tuple[str, ...] = ("top", "new", "best", "ask", "show")
 SUPPORTED_FEED_IDS: tuple[str, ...] = ("hn_top", "hn_new", "hn_best", "hn_ask", "hn_show")
@@ -77,8 +79,18 @@ class HackerNewsFeedSource(FeedSource):
         endpoint = _FEED_ENDPOINTS.get(feed_variant.strip().lower(), "topstories.json")
         return f"{_HN_BASE}/{endpoint}"
 
+    def _retry_delay(self, attempt: int, response: httpx.Response | None = None) -> float:
+        if response is not None:
+            ra = response.headers.get("Retry-After")
+            if ra:
+                try:
+                    return max(0.0, min(float(ra), 5.0))
+                except ValueError:
+                    pass
+        return self._retry_backoff_s * (2**attempt)
+
     async def _get_json(self, client: httpx.AsyncClient, url: str) -> Any:
-        """GET JSON with lightweight exponential-backoff retry on timeouts, 429, and 5xx."""
+        """GET JSON with exponential-backoff retry on timeouts, 429, and 5xx."""
         last_exc: Exception | None = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -86,21 +98,17 @@ class HackerNewsFeedSource(FeedSource):
                 status = getattr(r, "status_code", None)
                 if isinstance(status, int) and (status == 429 or 500 <= status < 600):
                     if attempt < self._max_retries:
-                        await asyncio.sleep(self._retry_backoff_s * (2**attempt))
+                        await asyncio.sleep(self._retry_delay(attempt, r))
                         continue
                 r.raise_for_status()
                 return r.json()
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
-                code = exc.response.status_code if exc.response is not None else 0
-                if (code == 429 or 500 <= code < 600) and attempt < self._max_retries:
-                    await asyncio.sleep(self._retry_backoff_s * (2**attempt))
-                    continue
                 raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 if attempt < self._max_retries:
-                    await asyncio.sleep(self._retry_backoff_s * (2**attempt))
+                    await asyncio.sleep(self._retry_delay(attempt))
                     continue
                 raise
 
@@ -142,7 +150,10 @@ class HackerNewsFeedSource(FeedSource):
         return items, has_more
 
     async def _fetch_item(self, client: httpx.AsyncClient, external_id: str) -> dict[str, Any] | None:
-        url = f"{_HN_BASE}/item/{external_id}.json"
+        clean_id = str(external_id).strip()
+        if not _HN_ID_RE.fullmatch(clean_id):
+            raise ValueError(f"Invalid Hacker News external_id: {external_id!r}")
+        url = f"{_HN_BASE}/item/{clean_id}.json"
         data = await self._get_json(client, url)
         return data if isinstance(data, dict) else None
 
