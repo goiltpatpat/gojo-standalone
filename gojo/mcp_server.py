@@ -15,6 +15,7 @@ from typing import Any
 
 from .agent_tools import (
     _apply_max_chars,
+    _apply_max_chars_json,
     format_archive_search_for_agent,
     format_deep_dive_for_agent,
     format_radar_for_agent,
@@ -96,7 +97,7 @@ def create_mcp_server(
         focus: str | None = None,
         max_chars: int | None = None,
     ) -> str:
-        """Browse or search Hacker News feeds ('hn_top', 'hn_new', 'hn_best', 'hn_ask', 'hn_show')."""
+        """Browse or search multi-sensor feeds ('hn_top', 'hn_new', 'hn_best', 'hn_ask', 'hn_show', 'lobsters_hot', 'lobsters_new', 'github_trending')."""
         svc = _get_service()
         res = await tool_search_hn(
             svc, feed_id=feed_id, page=page, query=query, focus=focus
@@ -158,9 +159,10 @@ def create_mcp_server(
         summary_type: str = "quick",
         locale: str = "en",
         include_comments: bool = True,
+        feed_provider: str | None = None,
         max_chars: int | None = None,
     ) -> str:
-        """Fetch full article and generate an anti-slop technical summary with community discussion synthesis."""
+        """Fetch full article and generate an anti-slop technical summary across HN, Lobste.rs, or GitHub Trending."""
         svc = _get_service()
         res = await tool_summarize_hn(
             svc,
@@ -168,6 +170,7 @@ def create_mcp_server(
             summary_type=summary_type,
             locale=locale,
             include_comments=include_comments,
+            feed_provider=feed_provider,
         )
         return format_summary_for_agent(res, max_chars=max_chars)
 
@@ -201,7 +204,7 @@ def create_mcp_server(
         since_last: bool = False,
         max_chars: int | None = None,
     ) -> str:
-        """Generate a synthesized executive technology briefing from Hacker News stories."""
+        """Generate a synthesized executive technology briefing from any supported multi-sensor feed."""
         svc = _get_service()
         res = await tool_briefing_hn(
             svc,
@@ -214,13 +217,13 @@ def create_mcp_server(
         return _apply_max_chars(str(res["briefing_markdown"]), max_chars)
 
     @mcp.tool()
-    async def hn_get_story(external_id: str) -> str:
+    async def hn_get_story(external_id: str, max_chars: int | None = None) -> str:
         """Fetch raw submission metadata (score, author, URL, comments count) for a Hacker News story."""
         svc = _get_service()
         story = await tool_get_hn_story(svc, external_id=external_id)
         if story is None:
             return json.dumps({"error": f"Story '{external_id}' not found."})
-        return json.dumps(story, indent=2, ensure_ascii=False)
+        return _apply_max_chars_json(story, max_chars)
 
     @mcp.tool()
     async def hn_search_archive(
@@ -234,13 +237,13 @@ def create_mcp_server(
         return format_archive_search_for_agent(res, max_chars=max_chars)
 
     @mcp.tool()
-    async def hn_get_artifact(artifact_id: str) -> str:
+    async def hn_get_artifact(artifact_id: str, max_chars: int | None = None) -> str:
         """Retrieve an existing cached summary artifact by its UUID."""
         svc = _get_service()
         artifact = await tool_get_artifact(svc, artifact_id=artifact_id)
         if artifact is None:
             return json.dumps({"error": f"Artifact '{artifact_id}' not found."})
-        return json.dumps(artifact, indent=2, ensure_ascii=False)
+        return _apply_max_chars_json(artifact, max_chars)
 
     if hasattr(mcp, "prompt"):
         @mcp.prompt()
@@ -316,14 +319,25 @@ def create_mcp_server(
 
         @mcp.resource("gojo://archive/recent")
         async def resource_archive_recent() -> str:
-            """Return recent locally cached summary artifacts as JSON."""
+            """Return a compact metadata index of recent locally cached summary artifacts as JSON."""
             svc = _get_service()
             artifacts = await svc.list_recent_artifacts(limit=20)
-            return json.dumps(
-                [art.model_dump(mode="json") for art in artifacts],
-                indent=2,
-                ensure_ascii=False,
-            )
+            index = [
+                {
+                    "id": art.id,
+                    "feed_provider": art.feed_provider,
+                    "external_id": art.external_id,
+                    "title": art.title,
+                    "source_url": art.source_url,
+                    "summary_type": art.summary_type,
+                    "locale": art.locale,
+                    "created_at": art.created_at.isoformat() if art.created_at else None,
+                    "key_takeaway": (art.summary_extra or {}).get("key_takeaway"),
+                    "entities": (art.summary_extra or {}).get("entities") or [],
+                }
+                for art in artifacts
+            ]
+            return json.dumps(index, indent=2, ensure_ascii=False)
 
         @mcp.resource("gojo://profile/focus")
         async def resource_profile_focus() -> str:

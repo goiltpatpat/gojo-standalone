@@ -1,19 +1,23 @@
 """
-Gojo Standalone — Production-grade Hacker News workflow and agent tool engine.
-Extracted and refined from patzelife-plugin-agentdiscord.
+Gojo Standalone ("Six Eyes / Rikugan") — Autonomous multi-sensor tech intelligence
+engine, signal radar, temporal knowledge graph, and AI agent toolkit.
 """
+
+__version__ = "2.3.0"
 
 from .agent_tools import (
     HN_AGENT_TOOL_DEFINITIONS,
     GojoAgentToolkit,
     format_archive_search_for_agent,
     format_deep_dive_for_agent,
+    format_entity_graph_for_agent,
     format_radar_for_agent,
     format_search_for_agent,
     format_summary_for_agent,
     format_topic_pulse_for_agent,
     tool_briefing_hn,
     tool_deep_dive_hn,
+    tool_entity_graph,
     tool_get_artifact,
     tool_get_hn_story,
     tool_radar_hn,
@@ -22,6 +26,11 @@ from .agent_tools import (
     tool_search_hn_full,
     tool_summarize_hn,
     tool_topic_pulse,
+)
+from .interpretation import (
+    extract_interpretation_fields,
+    extract_summary_extra_from_markdown,
+    lint_digest_markdown,
 )
 from .mcp_server import create_mcp_server, run_mcp_server
 from .providers.algolia import HackerNewsAlgoliaProvider
@@ -33,6 +42,7 @@ from .providers.hn import (
 )
 from .providers.llm import (
     AutoLLMProvider,
+    CompletionResult,
     GeminiProvider,
     LLMProvider,
     OllamaProvider,
@@ -41,13 +51,18 @@ from .providers.llm import (
 from .providers.lobsters import LobstersFeedSource
 from .service import GojoHNService
 from .signals import (
+    BayesianInterestModel,
     annotate_cross_source_clusters,
     build_adaptive_focus_profile,
     cluster_related_stories,
     compute_story_signals,
     enrich_items_with_signals,
+    enrich_items_with_surprise_and_novelty,
+    extract_tech_entities,
+    fuse_radar_rankings,
     profile_to_focus_query,
     rank_items_by_focus,
+    rank_items_by_weighted_focus,
 )
 from .types import (
     ALL_SUPPORTED_FEED_IDS,
@@ -62,6 +77,7 @@ from .types import (
 )
 
 __all__ = [
+    "__version__",
     "GojoHNService",
     "HackerNewsFeedSource",
     "LobstersFeedSource",
@@ -71,6 +87,7 @@ __all__ = [
     "ALL_SUPPORTED_FEED_IDS",
     "HackerNewsAlgoliaProvider",
     "AutoLLMProvider",
+    "CompletionResult",
     "LLMProvider",
     "OpenAIProvider",
     "GeminiProvider",
@@ -85,11 +102,19 @@ __all__ = [
     "SummaryType",
     "compute_story_signals",
     "enrich_items_with_signals",
+    "enrich_items_with_surprise_and_novelty",
     "cluster_related_stories",
     "annotate_cross_source_clusters",
     "rank_items_by_focus",
+    "rank_items_by_weighted_focus",
     "build_adaptive_focus_profile",
     "profile_to_focus_query",
+    "BayesianInterestModel",
+    "extract_tech_entities",
+    "fuse_radar_rankings",
+    "extract_interpretation_fields",
+    "extract_summary_extra_from_markdown",
+    "lint_digest_markdown",
     "HN_AGENT_TOOL_DEFINITIONS",
     "GojoAgentToolkit",
     "tool_search_hn",
@@ -102,12 +127,14 @@ __all__ = [
     "tool_get_hn_story",
     "tool_get_artifact",
     "tool_search_archive",
+    "tool_entity_graph",
     "format_search_for_agent",
     "format_radar_for_agent",
     "format_topic_pulse_for_agent",
     "format_summary_for_agent",
     "format_deep_dive_for_agent",
     "format_archive_search_for_agent",
+    "format_entity_graph_for_agent",
     "create_mcp_server",
     "run_mcp_server",
 ]

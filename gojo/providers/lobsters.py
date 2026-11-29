@@ -9,6 +9,7 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,6 +20,7 @@ from .base import FeedSource
 
 _LOBSTERS_BASE = "https://lobste.rs"
 _LOBSTERS_PAGE_SIZE = 25
+_LOBSTERS_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 SUPPORTED_LOBSTERS_VARIANTS: tuple[str, ...] = ("hot", "hottest", "lobsters_hot", "new", "newest", "lobsters_new")
 
@@ -132,10 +134,83 @@ class LobstersFeedSource(FeedSource):
 
     async def get_item(self, *, external_id: str) -> dict[str, Any] | None:
         """Fetch single story details by Lobste.rs short_id."""
+        clean_id = str(external_id).strip()
+        if not _LOBSTERS_ID_RE.fullmatch(clean_id):
+            raise ValueError(f"Invalid Lobste.rs external_id: {external_id!r}")
         client = self._get_client()
-        url = f"{_LOBSTERS_BASE}/s/{external_id}.json"
+        url = f"{_LOBSTERS_BASE}/s/{clean_id}.json"
         data = await self._get_json(client, url)
         return data if isinstance(data, dict) else None
+
+    async def fetch_discussion_context(
+        self,
+        external_id: str,
+        *,
+        max_comments: int = 15,
+        max_chars: int = 4000,
+    ) -> str:
+        """Fetch Lobste.rs comments for a story and format with [1]/[1.1] thread paths."""
+        try:
+            data = await self.get_item(external_id=external_id)
+        except Exception:
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        raw_comments = data.get("comments")
+        if not isinstance(raw_comments, list) or not raw_comments:
+            return ""
+
+        entries: list[str] = []
+        selected = 0
+        # Lobste.rs comments are flat in display order with `indent_level` and `comment_plain`
+        header_reserve = 90
+        budget = max(0, max_chars - header_reserve)
+        used = 0
+        root_idx = 0
+        sub_idx = 0
+
+        for c in raw_comments:
+            if selected >= max_comments:
+                break
+            if not isinstance(c, dict):
+                continue
+            text = (c.get("comment_plain") or c.get("comment") or "").strip()
+            if len(text) < 15:
+                continue
+            author_obj = c.get("commenting_user")
+            if isinstance(author_obj, dict):
+                author = str(author_obj.get("username") or "anonymous")
+            elif isinstance(author_obj, str) and author_obj.strip():
+                author = author_obj.strip()
+            else:
+                author = "anonymous"
+            indent_level = max(0, min(int(c.get("indent_level") or 0), 3))
+            if indent_level == 0:
+                root_idx += 1
+                sub_idx = 0
+                path = str(root_idx)
+            else:
+                if root_idx == 0:
+                    root_idx = 1
+                sub_idx += 1
+                path = f"{root_idx}.{sub_idx}"
+
+            snippet = text if len(text) <= 600 else text[:600] + "..."
+            entry = f"{'  ' * indent_level}[{path}] @{author}: {snippet}"
+            sep = 2 if entries else 0
+            if used + sep + len(entry) > budget:
+                if not entries and budget > 40:
+                    entries.append(entry[: budget - 3].rstrip() + "...")
+                    selected += 1
+                break
+            entries.append(entry)
+            used += sep + len(entry)
+            selected += 1
+
+        if not entries:
+            return ""
+        header = f"--- Lobste.rs Community Discussion ({len(raw_comments)} total comments, showing top {selected}) ---"
+        return "\n\n".join([header, *entries])
 
     def _to_feed_item(self, story: dict[str, Any]) -> DigestFeedItem:
         submitter = story.get("submitter_user")

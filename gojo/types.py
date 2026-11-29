@@ -53,6 +53,9 @@ class DigestFeedItem(BaseModel):
     descendants: int | None = None
     velocity: float | None = None
     debate_ratio: float | None = None
+    sensor_percentile: float | None = None
+    surprise_score: float | None = None
+    novelty_score: float | None = None
     signal_badges: list[str] = Field(default_factory=list)
     raw: dict[str, Any] | None = None
 
@@ -133,12 +136,15 @@ def artifact_row_to_model(row: dict[str, Any]) -> DigestArtifact:
         except Exception:
             created = None
 
+    raw_id = row.get("id")
+    raw_fp = row.get("fingerprint")
+    raw_ext = row.get("external_id")
     return DigestArtifact(
-        id=str(row.get("id")),
-        fingerprint=str(row.get("fingerprint")),
+        id=str(raw_id) if raw_id is not None else str(uuid.uuid4()),
+        fingerprint=str(raw_fp) if raw_fp is not None else "",
         fingerprint_version=str(row.get("fingerprint_version") or "v2"),
         feed_provider=str(row.get("feed_provider") or "hn"),
-        external_id=str(row.get("external_id")),
+        external_id=str(raw_ext) if raw_ext is not None else "",
         title=row.get("title"),
         source_url=row.get("source_url"),
         locale=str(row.get("locale") or "en"),

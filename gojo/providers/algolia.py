@@ -220,8 +220,11 @@ class HackerNewsAlgoliaProvider:
 
     async def get_item(self, external_id: str) -> dict[str, Any] | None:
         """Fetch complete item data with full nested comment tree in 1 HTTP call."""
+        clean_id = str(external_id).strip()
+        if not re.fullmatch(r"\d+", clean_id):
+            return None
         client = await self._get_client()
-        url = ALGOLIA_ITEM_URL.format(item_id=str(external_id).strip())
+        url = ALGOLIA_ITEM_URL.format(item_id=clean_id)
         try:
             resp = await client.get(url)
             if resp.status_code == 404:
@@ -311,6 +314,11 @@ class HackerNewsAlgoliaProvider:
         )
 
         entries: list[str] = []
+        # Reserve space for header + "\n\n" separator so final string respects max_chars
+        header_reserve = len(
+            f"--- Hacker News Community Discussion ({total_valid} total comments, showing top {max_comments}) ---\n\n"
+        )
+        body_budget = max(0, max_chars - header_reserve)
         total_len = 0
         selected_count = 0
 
@@ -335,13 +343,20 @@ class HackerNewsAlgoliaProvider:
                 indent = "  " * rel_depth
                 text_snippet = text if len(text) <= 600 else text[:600] + "..."
                 entry = f"{indent}[{path}] @{author}: {text_snippet}"
+                sep_len = 2 if entries else 0
 
-                if total_len + len(entry) > max_chars:
+                if total_len + sep_len + len(entry) > body_budget:
+                    if not entries and body_budget > 20:
+                        # Always preserve at least a truncated top comment instead of returning ""
+                        truncated = entry[: max(1, body_budget - 3)].rstrip() + "..."
+                        entries.append(truncated)
+                        total_len += len(truncated)
+                        selected_count += 1
                     budget_exhausted = True
                     break
 
                 entries.append(entry)
-                total_len += len(entry)
+                total_len += sep_len + len(entry)
                 selected_count += 1
 
             if budget_exhausted:

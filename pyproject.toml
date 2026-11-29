@@ -4,9 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gojo-hn"
-version = "2.2.0"
-description = "Gojo Standalone (Six Eyes / Rikugan) — Autonomous Hacker News intelligence engine, signal radar, and AI agent toolkit"
+version = "2.3.0"
+description = "Gojo Standalone (Six Eyes / Rikugan) — Autonomous multi-sensor tech intelligence engine, signal radar, temporal knowledge graph, and AI agent toolkit"
 readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Gojo Standalone Contributors" }]
 requires-python = ">=3.10"
 keywords = [
     "hacker-news",
@@ -43,10 +45,14 @@ mcp = [
 docs = [
     "pypdf>=4.0.0",
 ]
+vec = [
+    "sqlite-vec>=0.1.6",
+]
 all = [
     "openai>=1.0.0",
     "mcp>=1.0.0",
     "pypdf>=4.0.0",
+    "sqlite-vec>=0.1.6",
 ]
 test = [
     "pytest>=7.4.0",

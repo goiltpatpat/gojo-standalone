@@ -16,13 +16,54 @@ from .types import ALL_SUPPORTED_FEED_IDS, DigestFeedItem
 
 
 def _apply_max_chars(text: str, max_chars: int | None) -> str:
-    """Enforce an optional hard character budget for agent context windows."""
+    """Enforce an optional hard character budget on line/word boundaries for agent context windows."""
     if max_chars is None or max_chars <= 0 or len(text) <= max_chars:
         return text
     suffix = "\n... [truncated]"
     if max_chars <= len(suffix):
         return text[:max_chars]
-    return text[: max_chars - len(suffix)].rstrip() + suffix
+    cutoff = max_chars - len(suffix)
+    head = text[:cutoff]
+    # Prefer snapping back to the nearest newline (within last 25% of budget) so structure stays intact
+    last_nl = head.rfind("\n")
+    if last_nl >= int(cutoff * 0.75):
+        head = head[:last_nl]
+    else:
+        last_sp = head.rfind(" ")
+        if last_sp >= int(cutoff * 0.85):
+            head = head[:last_sp]
+    return head.rstrip() + suffix
+
+
+def _apply_max_chars_json(data: Any, max_chars: int | None) -> str:
+    """Serialize JSON while guaranteeing valid JSON output even under a tight max_chars budget."""
+    pretty = json.dumps(data, indent=2, ensure_ascii=False)
+    if max_chars is None or max_chars <= 0 or len(pretty) <= max_chars:
+        return pretty
+    compact = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    if len(compact) <= max_chars:
+        return compact
+    # Fall back to a valid truncated JSON envelope instead of slicing raw JSON syntax
+    overhead = len('{"truncated":true,"preview":""}')
+    preview_budget = max(0, max_chars - overhead)
+    return json.dumps(
+        {"truncated": True, "preview": compact[:preview_budget]},
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def _strip_json_schema_defaults(obj: Any) -> Any:
+    """Recursively strip 'default' keys for strict Gemini FunctionDeclaration compatibility."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_json_schema_defaults(v)
+            for k, v in obj.items()
+            if k != "default"
+        }
+    if isinstance(obj, list):
+        return [_strip_json_schema_defaults(item) for item in obj]
+    return obj
 
 
 def filter_items_by_query(items: list[DigestFeedItem], query: str | None) -> list[DigestFeedItem]:
@@ -70,21 +111,74 @@ async def tool_summarize_hn(
     summary_type: str = "quick",
     locale: str = "en",
     include_comments: bool = True,
+    feed_provider: str | None = None,
 ) -> dict[str, Any]:
     """
-    Summarize a Hacker News story by ID using AI with anti-slop guidelines
-    and optional community discussion synthesis.
+    Summarize a story by ID across any supported sensor (`hn`, `lobsters`, `github`)
+    using AI with anti-slop guidelines and optional community discussion / README synthesis.
     """
     res = await svc.summarize(
         external_id=str(external_id),
         summary_type=summary_type,
         locale=locale,
         include_comments=include_comments,
+        feed_provider=feed_provider,
     )
     return {
         "artifact": res.artifact.model_dump(mode="json"),
         "completion": res.completion.model_dump(mode="json"),
     }
+
+
+async def tool_entity_graph(
+    svc: GojoHNService,
+    *,
+    entity: str | None = None,
+    days: int = 30,
+    limit: int = 15,
+) -> dict[str, Any]:
+    """Query the SQLite-native Entity Temporal Knowledge Graph (top entities, relations, co-occurrence bursts)."""
+    return await svc.entity_graph_pulse(entity=entity, days=days, limit=limit)
+
+
+def format_entity_graph_for_agent(
+    data: dict[str, Any],
+    *,
+    max_chars: int | None = None,
+) -> str:
+    """Format an Entity Temporal Knowledge Graph pulse for AI agent consumption."""
+    target = data.get("entity") or "All Tracked Entities"
+    days = data.get("window_days", 30)
+    lines = [f"## Six Eyes Entity Graph ({target} | Last {days}d)\n"]
+    top_ents = data.get("top_entities") or []
+    if top_ents:
+        lines.append("### Top Entities")
+        for e in top_ents:
+            lines.append(
+                f"- **{e['entity']}**: {e['mentions']} mentions "
+                f"(recent: {e['recent_mentions']}, momentum: {e['momentum_ratio']:.2f})"
+            )
+        lines.append("")
+    bursts = data.get("cooccurrence_bursts") or []
+    if bursts:
+        lines.append("### Co-Occurrence Bursts")
+        for b in bursts:
+            pair = b.get("pair") or []
+            if len(pair) == 2:
+                lines.append(
+                    f"- **{pair[0]} + {pair[1]}**: {b['recent_cooccurrences']} recent / "
+                    f"{b['total_cooccurrences']} total (burst: {b['burst_ratio']:.2f})"
+                )
+        lines.append("")
+    rels = data.get("relations") or []
+    if rels:
+        lines.append("### Entity Relations")
+        for r in rels:
+            lines.append(f"- `{r['src']}` --[{r['relation']}]--> `{r['dst']}` (weight: {r['weight']})")
+        lines.append("")
+    if not top_ents and not bursts and not rels:
+        lines.append("No entity graph sightings recorded in this window yet.")
+    return _apply_max_chars("\n".join(lines).strip(), max_chars)
 
 
 async def tool_briefing_hn(
@@ -887,7 +981,7 @@ class GojoAgentToolkit:
                 {
                     "name": fn["name"],
                     "description": fn["description"],
-                    "parameters": copy.deepcopy(fn["parameters"]),
+                    "parameters": _strip_json_schema_defaults(copy.deepcopy(fn["parameters"])),
                 }
                 for fn in (t["function"] for t in HN_AGENT_TOOL_DEFINITIONS)
             ]
@@ -962,9 +1056,7 @@ class GojoAgentToolkit:
                 if story is None:
                     return _err(f"Story '{kwargs.get('external_id', '')}' not found.")
                 if as_text:
-                    return _apply_max_chars(
-                        json.dumps(story, indent=2, ensure_ascii=False), max_chars
-                    )
+                    return _apply_max_chars_json(story, max_chars)
                 return story
             if name == "hn_search_archive":
                 res = await tool_search_archive(svc, **kwargs)
@@ -978,10 +1070,11 @@ class GojoAgentToolkit:
                 if art is None:
                     return _err(f"Artifact '{kwargs.get('artifact_id', '')}' not found.")
                 if as_text:
-                    return _apply_max_chars(
-                        json.dumps(art, indent=2, ensure_ascii=False), max_chars
-                    )
+                    return _apply_max_chars_json(art, max_chars)
                 return art
+            if name == "hn_entity_graph":
+                res = await tool_entity_graph(svc, **kwargs)
+                return format_entity_graph_for_agent(res, max_chars=max_chars) if as_text else res
             return _err(f"Unknown tool '{name}'.")
         except Exception as exc:
             return _err(str(exc))

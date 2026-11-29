@@ -111,7 +111,7 @@ def is_public_http_url_for_fetch(url_string: str) -> bool:
         if not url_string or not isinstance(url_string, str):
             return False
         u = urlparse(url_string.strip())
-        if u.username or u.password:
+        if u.username or u.password or "@" in (u.netloc or ""):
             return False
         if u.scheme not in ("http", "https"):
             return False
@@ -149,26 +149,26 @@ def is_public_http_url_for_fetch(url_string: str) -> bool:
         return False
 
 
-async def validate_public_url_with_dns(url: str) -> tuple[bool, str]:
+async def resolve_and_validate_public_url(url: str) -> tuple[bool, str, list[str]]:
     """
     Validate a URL with static SSRF checks followed by async DNS resolution.
     Rejects if any resolved A/AAAA address is non-public or if DNS resolution fails.
-    Returns `(True, "")` on success or `(False, reason)` on rejection.
+    Returns `(True, "", validated_ips)` on success or `(False, reason, [])` on rejection.
     """
     if not is_public_http_url_for_fetch(url):
-        return False, "URL failed static SSRF validation"
+        return False, "URL failed static SSRF validation", []
 
     u = urlparse(url.strip())
     hostname = (u.hostname or "").strip().lower().rstrip(".")
     if not hostname:
-        return False, "URL has no hostname"
+        return False, "URL has no hostname", []
 
     # If hostname is already a literal IP, static check already verified it with is_public_ip
     try:
         ipaddress.ip_address(hostname)
         if is_public_ip(hostname):
-            return True, ""
-        return False, f"IP address '{hostname}' is not public"
+            return True, "", [hostname]
+        return False, f"IP address '{hostname}' is not public", []
     except ValueError:
         pass
 
@@ -176,17 +176,32 @@ async def validate_public_url_with_dns(url: str) -> tuple[bool, str]:
         loop = asyncio.get_running_loop()
         addrinfos = await loop.getaddrinfo(hostname, None)
     except Exception as exc:
-        return False, f"DNS resolution failed for '{hostname}': {exc}"
+        return False, f"DNS resolution failed for '{hostname}': {exc}", []
 
     if not addrinfos:
-        return False, f"DNS resolution returned no addresses for '{hostname}'"
+        return False, f"DNS resolution returned no addresses for '{hostname}'", []
 
+    validated_ips: list[str] = []
+    seen_ips: set[str] = set()
     for info in addrinfos:
         sockaddr = info[4]
         if not sockaddr:
-            return False, f"Invalid DNS record for '{hostname}'"
+            return False, f"Invalid DNS record for '{hostname}'", []
         ip_str = str(sockaddr[0])
         if not is_public_ip(ip_str):
-            return False, f"Resolved IP '{ip_str}' for '{hostname}' is not public"
+            return False, f"Resolved IP '{ip_str}' for '{hostname}' is not public", []
+        if ip_str not in seen_ips:
+            seen_ips.add(ip_str)
+            validated_ips.append(ip_str)
 
-    return True, ""
+    return True, "", validated_ips
+
+
+async def validate_public_url_with_dns(url: str) -> tuple[bool, str]:
+    """
+    Validate a URL with static SSRF checks followed by async DNS resolution.
+    Rejects if any resolved A/AAAA address is non-public or if DNS resolution fails.
+    Returns `(True, "")` on success or `(False, reason)` on rejection.
+    """
+    ok, reason, _ = await resolve_and_validate_public_url(url)
+    return ok, reason

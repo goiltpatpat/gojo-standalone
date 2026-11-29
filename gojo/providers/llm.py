@@ -1,6 +1,6 @@
 """
 Multi-model LLM Provider Gateway for Gojo.
-Provides unified, resilient access across OpenAI, Google Gemini, Anthropic,
+Provides unified, resilient access across OpenAI, Google Gemini,
 and zero-cost offline local inference via Ollama (localhost:11434).
 """
 
@@ -11,6 +11,7 @@ import os
 import re
 import time
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -49,6 +50,59 @@ def _is_transient_error(exc: BaseException) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class CompletionResult:
+    """Concurrency-safe completion output carrying exact model and provider metadata."""
+
+    text: str
+    model: str | None
+    provider: str
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None and cause is not exc:
+        return _extract_status_code(cause)
+    return None
+
+
+def _should_trip_cooldown(exc: BaseException) -> bool:
+    """
+    Return True when a failure indicates provider-level unavailability (network/timeout,
+    401/403 auth, 429 rate-limit, 5xx server error, or unknown runtime failure).
+    Per-prompt client errors (400/422) should NOT blacklist a healthy provider.
+    """
+    if _is_transient_error(exc):
+        return True
+    code = _extract_status_code(exc)
+    if code is not None:
+        if code in (400, 422):
+            return False
+        if code in (401, 403, 404, 429) or 500 <= code < 600:
+            return True
+    return True
+
+
+def _model_compatible_with_provider(model: str | None, provider_name: str) -> bool:
+    """Avoid forwarding provider-specific model names (e.g. gpt-4o -> gemini) during failover."""
+    if not model:
+        return True
+    m = model.strip().lower()
+    p = (provider_name or "").strip().lower()
+    if p == "gemini":
+        return not (m.startswith("gpt-") or m.startswith("o1") or m.startswith("o3") or m.startswith("o4"))
+    if p == "openai":
+        return not m.startswith("gemini-")
+    if p == "ollama":
+        return not (m.startswith("gpt-") or m.startswith("gemini-"))
+    return True
+
+
 class LLMProvider(ABC):
     """Abstract interface for LLM completions."""
 
@@ -69,6 +123,27 @@ class LLMProvider(ABC):
         model: str | None = None,
         max_tokens: int = 4096,
     ) -> str: ...
+
+    async def complete_with_meta(
+        self,
+        *,
+        system_prompt: str,
+        user_message: str,
+        model: str | None = None,
+        max_tokens: int = 4096,
+    ) -> CompletionResult:
+        """Return CompletionResult(text, model, provider) without cross-coroutine state races."""
+        text = await self.complete(
+            system_prompt=system_prompt,
+            user_message=user_message,
+            model=model,
+            max_tokens=max_tokens,
+        )
+        return CompletionResult(
+            text=text,
+            model=self.last_used_model or model or self.default_model,
+            provider=self.last_used_provider or self.provider_name,
+        )
 
     async def close(self) -> None:
         """Release any pooled network resources held by this provider."""
@@ -211,12 +286,16 @@ class OllamaProvider(LLMProvider):
     """Local offline inference provider via Ollama with pooled httpx.AsyncClient."""
 
     def __init__(self, base_url: str | None = None, model: str | None = None) -> None:
-        self.base_url = (base_url or OLLAMA_DEFAULT_BASE_URL).rstrip("/")
+        default_url = os.getenv("OLLAMA_HOST", OLLAMA_DEFAULT_BASE_URL)
+        self.base_url = (base_url or default_url).rstrip("/")
         self.model = model or os.getenv("GOJO_HN_OLLAMA_MODEL")
         self.default_model: str | None = self.model
         self.last_used_model: str | None = None
         self.last_used_provider: str | None = None
         self._client: httpx.AsyncClient | None = None
+        self._models_cache: list[str] | None = None
+        self._models_cache_at: float = 0.0
+        self._models_cache_ttl_s: float = 30.0
 
     @property
     def provider_name(self) -> str:
@@ -234,17 +313,29 @@ class OllamaProvider(LLMProvider):
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
         self._client = None
+        self._models_cache = None
 
-    async def get_available_models(self) -> list[str]:
-        """Query installed models from Ollama."""
+    async def get_available_models(self, *, force_refresh: bool = False) -> list[str]:
+        """Query installed models from Ollama with a short TTL cache."""
+        now = time.monotonic()
+        if (
+            not force_refresh
+            and self._models_cache is not None
+            and (now - self._models_cache_at) < self._models_cache_ttl_s
+        ):
+            return list(self._models_cache)
         try:
             client = self._get_client()
             r = await client.get(f"{self.base_url}/api/tags", timeout=3.0)
             if r.status_code == 200:
                 data = r.json()
-                return [m.get("name") for m in data.get("models", []) if m.get("name")]
+                models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+                self._models_cache = models
+                self._models_cache_at = now
+                return list(models)
         except Exception:
             pass
+        self._models_cache = None
         return []
 
     async def is_available(self) -> bool:
@@ -465,11 +556,11 @@ class AutoLLMProvider(LLMProvider):
         user_message: str,
         model: str | None,
         max_tokens: int,
-    ) -> str:
+    ) -> CompletionResult:
         last_exc: Exception | None = None
         for attempt in range(self.max_retries_per_provider + 1):
             try:
-                result = await provider.complete(
+                res = await provider.complete_with_meta(
                     system_prompt=system_prompt,
                     user_message=user_message,
                     model=model,
@@ -477,33 +568,39 @@ class AutoLLMProvider(LLMProvider):
                 )
                 self._clear_cooldown(provider.provider_name)
                 self._cached_provider = provider
-                self.last_used_provider = provider.provider_name
+                self.last_used_provider = res.provider or provider.provider_name
                 self.last_used_model = (
-                    provider.last_used_model
+                    res.model
+                    or provider.last_used_model
                     or model
                     or getattr(provider, "default_model", None)
                 )
-                return result
+                return CompletionResult(
+                    text=res.text,
+                    model=self.last_used_model,
+                    provider=self.last_used_provider,
+                )
             except Exception as exc:
                 last_exc = exc
                 if _is_transient_error(exc) and attempt < self.max_retries_per_provider:
                     await asyncio.sleep(self.retry_backoff_s * (2**attempt))
                     continue
-                self._mark_failed(provider.provider_name)
+                if _should_trip_cooldown(exc):
+                    self._mark_failed(provider.provider_name)
                 raise
 
         if last_exc is not None:
             raise last_exc
         raise RuntimeError(f"Provider '{provider.provider_name}' failed unexpectedly.")
 
-    async def complete(
+    async def complete_with_meta(
         self,
         *,
         system_prompt: str,
         user_message: str,
         model: str | None = None,
         max_tokens: int = 4096,
-    ) -> str:
+    ) -> CompletionResult:
         errors: list[str] = []
 
         candidates = await self._iter_candidates()
@@ -515,7 +612,9 @@ class AutoLLMProvider(LLMProvider):
                 errors.append(f"{name}: skipped (cooldown active)")
                 continue
 
-            effective_model = model if idx == 0 else None
+            effective_model = (
+                model if (idx == 0 and _model_compatible_with_provider(model, name)) else None
+            )
             try:
                 return await self._try_provider(
                     provider,
@@ -534,7 +633,11 @@ class AutoLLMProvider(LLMProvider):
             else:
                 ollama = self._get_or_create_ollama()
                 if await ollama.is_available():
-                    effective_model = model if len(candidates) == 0 else None
+                    effective_model = (
+                        model
+                        if (len(candidates) == 0 and _model_compatible_with_provider(model, "ollama"))
+                        else None
+                    )
                     try:
                         return await self._try_provider(
                             ollama,
@@ -548,3 +651,19 @@ class AutoLLMProvider(LLMProvider):
 
         detail = "\nProvider errors:\n" + "\n".join(f"  - {e}" for e in errors) if errors else ""
         raise RuntimeError(f"{_NO_PROVIDER_GUIDANCE}{detail}")
+
+    async def complete(
+        self,
+        *,
+        system_prompt: str,
+        user_message: str,
+        model: str | None = None,
+        max_tokens: int = 4096,
+    ) -> str:
+        res = await self.complete_with_meta(
+            system_prompt=system_prompt,
+            user_message=user_message,
+            model=model,
+            max_tokens=max_tokens,
+        )
+        return res.text
