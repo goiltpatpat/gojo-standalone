@@ -90,7 +90,7 @@ gojo-standalone/
 │       ├── base.py               # StorageBackend ABC & temporal topic timeline helpers
 │       ├── memory.py             # Ephemeral In-Memory backend
 │       └── sqlite.py             # WAL SQLite backend with FTS5 archive, snapshots & topic pulse
-├── tests/                        # Automated pytest suite (130 unit tests)
+├── tests/                        # Automated pytest suite (131 unit tests)
 ├── AGENTS.md                     # Machine-readable operational contract for AI agents
 ├── pyproject.toml                # v2.3.0 packaging, extras ([ai], [mcp], [docs], [vec], [all], [test], [dev])
 └── requirements.txt
@@ -293,7 +293,7 @@ asyncio.run(main())
 
 ## 🧪 Testing & CI
 
-Run the full automated test suite (130 unit tests, also verified on Python 3.10–3.12 via `.github/workflows/ci.yml`):
+Run the full automated test suite (131 unit tests, also verified on Python 3.10–3.12 via `.github/workflows/ci.yml`):
 
 ```bash
 python3 -m pytest tests -v

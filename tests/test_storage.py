@@ -496,6 +496,28 @@ def _insert_snapshot_with_time(
 
 
 @pytest.mark.asyncio
+async def test_latest_snapshot_tie_breaks_on_insertion_order(tmp_db_path: str) -> None:
+    """Identical `seen_at` (coarse clocks) must resolve to the last inserted snapshot,
+    while a later insert with an older `seen_at` must still lose."""
+    seen = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    for storage in (MemoryStorage(), SQLiteStorage(tmp_db_path)):
+        for score, ts in ((100, seen), (275, seen), (1, seen - timedelta(hours=1))):
+            _insert_snapshot_with_time(
+                storage,
+                external_id="tie",
+                feed_id="hn_top",
+                rank=1,
+                score=score,
+                descendants=0,
+                seen_at=ts,
+                title="Tie",
+                url="",
+            )
+        latest = await storage.get_latest_snapshots(["tie"])
+        assert latest["tie"]["score"] == 275, type(storage).__name__
+
+
+@pytest.mark.asyncio
 async def test_topic_timeline_trends_and_takeaways(tmp_db_path: str) -> None:
     now = datetime.now(timezone.utc)
 
