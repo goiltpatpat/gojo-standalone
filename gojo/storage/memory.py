@@ -158,7 +158,11 @@ class MemoryStorage(StorageBackend):
             )
             if not filtered:
                 continue
-            latest = max(filtered, key=lambda s: str(s.get("seen_at") or ""))
+            # Tie-break on insertion order (mirrors SQLite's `id DESC`): coarse clocks,
+            # e.g. on Windows, can give consecutive snapshots identical `seen_at`.
+            _, latest = max(
+                enumerate(filtered), key=lambda p: (str(p[1].get("seen_at") or ""), p[0])
+            )
             result[key] = {
                 "rank": latest["rank"],
                 "score": latest["score"],
